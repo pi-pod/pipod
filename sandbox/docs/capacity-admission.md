@@ -33,14 +33,65 @@ the tenant subtree instead of reclaiming memory out of vendor/system services. T
 budget folds the tenant cap in (`min(explicit ?? min(total − reserve, fleet cap), tenant
 cap)`), so admission refuses past it with retryable `507`s — backpressure, not OOM.
 
-## Ceiling vs floor memory mode
+## Memory admission: ceiling, floor, measured
 
-`PI_POD_SANDBOX_MEMORY_ADMISSION=ceiling` (default) reserves each live sandbox's full
-memory ceiling. `floor` is the legacy mode that reserves only the 0.5 GiB reclaim floor
-and lets ceilings overcommit. Set `floor` only for legacy hosts during rollout.
+`PI_POD_SANDBOX_MEMORY_ADMISSION=ceiling` (the service default) reserves each live
+sandbox's full memory ceiling. `floor` is the legacy mode that reserves only the 0.5 GiB
+reclaim floor and lets ceilings overcommit. Set `floor` only for legacy hosts during rollout.
 
 A 24 GiB budget therefore admits six 4 GiB sandboxes under `ceiling` mode, not forty
 eight 0.5 GiB floors. Expect more `507`s after switching until placement reads capacity.
+
+`measured` (the self-hosted Compose default) charges each live sandbox what it has needed:
+the highest working set of the last ten minutes plus a quarter (at least 256 MiB), clamped
+to `[0.5 GiB floor, ceiling]` (`src/core/working-set.ts`). The working set is
+`memory.current` less file-backed page cache, reclaimable slab and swap cache — what the
+kernel cannot simply drop. It is sampled on the reaper tick. A sandbox with no sample yet
+(booting, or the first seconds after a restart) is charged `min(ceiling, 1 GiB)`. A frozen
+sandbox is re-measured right after its memory is reclaimed, so what was paged out stops
+counting at once.
+
+Measured mode always runs under a kernel fleet cap (`PI_POD_SANDBOX_FLEET_MEMORY_GB=0`
+becomes `auto`): admission no longer bounds what sandboxes can grow to, so the kernel must.
+When live sandboxes come to need more than the budget, `memory.debt` is positive. New
+admissions are refused (`memory_debt`) and the reaper retires what nobody is using — it
+freezes the longest-quiet sandbox that has been untouched for five minutes and is not using
+CPU, then stops genuinely idle ones. It never pauses a sandbox that was recently active;
+those are slowed by the kernel paging at their own or the fleet's `memory.high`.
+
+On the wire a measured host reports `capabilities.memoryAdmission: "floor"`: like a floor
+host it guarantees each sandbox its floor and nothing more, which is what placement needs
+to know. Platform (fleet) placement still requires `ceiling` hosts.
+
+## Swap and the throttle band
+
+`PI_POD_SANDBOX_SWAP_GB` (`auto`, a number, or unset/0 to leave host swap alone) makes the
+service keep a swap file at `<state>/swap/sandboxes.swap` and turn on zswap (zstd,
+zsmalloc, shrinker) in front of it (`src/runtime/swap.ts`). A host that already has that
+much swap is left as it is. The file is never deactivated by the service.
+
+When the host has swap, whoever provided it, each sandbox gets
+`memory.swap.max = ceiling` and `memory.high = ceiling − clamp(5%, 64 MiB, 256 MiB)`, with
+`memory.max` still the ceiling: near its ceiling a sandbox is throttled while cold pages
+are paged out, and is killed only past ceiling plus swap allowance. Without swap
+`memory.high` equals `memory.max` as before, because throttling with nowhere to put a page
+only delays the same kill. The `small-v1` profile never swaps.
+
+Measured on kernel 6.8: freezing a sandbox holding 1.5 GiB of anonymous memory and writing
+its `memory.reclaim` left 4 MiB resident; an exec on the frozen sandbox answered in 125 ms.
+
+## Thin workspaces and the state volume
+
+Workspace images are created with `lazy_itable_init=1,lazy_journal_init=1` and mounted with
+`noinit_itable`, so an empty image allocates about 5 MB whatever its quota (139 MB for
+20 GiB and 542 MB for 100 GiB before). `fstrim` runs on a workspace when its sandbox stops
+and hourly while it runs, which is what returns deleted files' blocks to the host.
+
+Under `PI_POD_SANDBOX_DISK_ADMISSION=sparse` quotas may add up to more than the volume.
+`PI_POD_SANDBOX_STORAGE_QUOTA_GB` is optional on static hosts (the volume itself is then
+the budget) and still required on boat hosts. If the state volume's free space falls under
+1 GiB the reaper freezes running sandboxes and thaw is refused with `507 disk_capacity`
+until 2 GiB is free again; nothing is stopped or deleted.
 
 ## Desired-total reservation model
 
@@ -64,12 +115,12 @@ as `HealthResponse.capacity` (unauthenticated, host aggregates only, no tenant d
 
 | Field | Meaning |
 | --- | --- |
-| `memory.committed` | steady state promises of live (hot/warm) sandboxes |
+| `memory.committed` | steady state promises of live (hot/warm) sandboxes; under `measured` admission, what they have recently needed |
 | `memory.inFlight` | deltas held by transitions not yet at steady state |
 | `memory.quarantined` | reservations whose runtime state could not be resolved; charged until resolved |
-| `memory.debt` | `committed - budget` when pre-upgrade workloads exceed the budget; blocks all increases |
+| `memory.debt` | `committed - budget` when pre-upgrade workloads exceed the budget, or under `measured` admission when sandboxes grew past it; blocks all increases |
 | `memory.available` | `max(0, budget - committed - inFlight - quarantined)`; a new request's ceiling is compared to this |
-| `disk.committed` | full quota of every local (non-archived) workspace, including stopped/error |
+| `disk.committed` | full quota of every local (non-archived) workspace, including stopped/error; under `sparse` admission, the blocks each occupies (at least `PI_POD_SANDBOX_SPARSE_MIN_DISK_GB`) |
 | `disk.quarantined` | archived rows that still hold a local image, plus unresolved reservations |
 | `disk.allocated` | blocks sparse images actually occupy on the host (informational, not charged) |
 | `transitions.inFlight/maxInFlight` | launch/restore slots held vs `PI_POD_SANDBOX_MAX_CONCURRENT_TRANSITIONS` (default 8) |

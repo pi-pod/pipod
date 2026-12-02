@@ -19,7 +19,8 @@ FROM node:22-bookworm-slim
 ENV NODE_ENV=production
 WORKDIR /app
 # crun runs the sandboxes; iproute2/nftables build their networks; e2fsprogs + mount
-# create the sparse fixed-size ext4 filesystem behind each writable overlay; tar+zstd+attr
+# create the sparse fixed-size ext4 filesystem behind each writable overlay, and util-linux
+# (in the base image) trims it and manages the swap file; tar+zstd+attr
 # pack archives (attr supplies setfattr, without which overlayfs opaque-directory whiteouts
 # cannot be reproduced on pull); ca-certificates lets the registry client verify TLS; tini is
 # the reaping PID 1 below.

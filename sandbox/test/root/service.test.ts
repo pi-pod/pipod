@@ -8,6 +8,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { deriveActivityToken } from "../../src/api/server.js";
 import { guaranteeCapacity, limitsFor, resolveCeiling, resolveGuarantee } from "../../src/core/resources.js";
+import { hostSwap } from "../../src/runtime/swap.js";
 import type { CreateSandboxRequest, ErrorResponse, ListResponse, SandboxInfoWire } from "../../src/wire.js";
 import { RootHarness, rootTestSkipReason } from "./harness.js";
 
@@ -356,7 +357,8 @@ test("root service integration", async (t) => {
         ceiling,
       });
 
-      const expected = limitsFor(resolveGuarantee(harness.cfg), resolveCeiling(harness.cfg, ceiling), harness.cfg.maxPids);
+      // The same host fact the service reads: with swap, memory.high sits below memory.max.
+      const expected = limitsFor(resolveGuarantee(harness.cfg), resolveCeiling(harness.cfg, ceiling), harness.cfg.maxPids, hostSwap().totalBytes > 0);
       const cgroup = path.join("/sys/fs/cgroup", harness.cgroupScope, sandbox.id);
       const value = (name: string): string => fs.readFileSync(path.join(cgroup, name), "utf8").trim();
       assert.equal(value("cpu.weight"), String(expected.cpuWeight));

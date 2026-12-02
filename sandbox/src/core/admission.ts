@@ -18,6 +18,7 @@ import type { Config } from "../config.js";
 import type { SandboxRow } from "../db/index.js";
 import { badRequest, capacityDenied, conflict, notFound } from "../errors.js";
 import type { CapacityCpu, CapacityDisk, CapacityMemory } from "../wire.js";
+import { WorkingSets } from "./working-set.js";
 
 export type ReservationKind = "create" | "start" | "restore" | "resize" | "import";
 export type ReservationStatus = "reserved" | "committed" | "released" | "quarantined";
@@ -87,6 +88,8 @@ export interface AdmissionOptions {
   host?: HostProbe;
   /** Spool directory whose file sizes are reported as scratch use. */
   spoolDir?: string;
+  /** What live sandboxes have recently needed; only measured admission reads it. */
+  workingSets?: WorkingSets;
 }
 
 const GB = 1024 ** 3;
@@ -184,6 +187,11 @@ export class AdmissionController {
   private readonly disks: DiskProbe;
   private readonly opts: AdmissionOptions;
   private readonly host: HostProbe;
+  /**
+   * Recent memory need per live sandbox. Whoever samples sandbox cgroups records here;
+   * measured admission charges from it. Unused under the other policies.
+   */
+  readonly workingSets: WorkingSets;
 
   constructor(
     db: Database.Database,
@@ -196,6 +204,7 @@ export class AdmissionController {
     this.disks = disks;
     this.opts = opts;
     this.host = opts.host ?? defaultHostProbe();
+    this.workingSets = opts.workingSets ?? new WorkingSets();
     // Additive journal beside the sandbox rows, so reservation and row commit atomically.
     this.db.exec(JOURNAL_SCHEMA);
   }
@@ -226,11 +235,19 @@ export class AdmissionController {
   rowMemoryCommitment(row: SandboxRow): number {
     // Only live sandboxes pin host memory; stopped/archived/error rows hold disk only.
     if (row.tier !== "hot" && row.tier !== "warm") return 0;
-    if (this.cfg.admission.memoryMode === "ceiling") {
-      // Ceiling mode reserves each live sandbox's full hard cap: ceilings may not overcommit.
-      return (row.ceiling.memoryGB ?? this.cfg.maximums.memoryGB) * GB;
+    const ceilingBytes = (row.ceiling.memoryGB ?? this.cfg.maximums.memoryGB) * GB;
+    const floorBytes = (row.resources.memoryGB ?? 0) * GB;
+    switch (this.cfg.admission.memoryMode) {
+      case "ceiling":
+        // Reserves each live sandbox's full hard cap: ceilings may not overcommit.
+        return ceilingBytes;
+      case "measured":
+        // What the sandbox has recently needed, so an unused ceiling costs the host nothing
+        // and a frozen sandbox whose memory was paged out stops holding its share.
+        return this.workingSets.charge(row.id, floorBytes, ceilingBytes, this.now());
+      case "floor":
+        return floorBytes;
     }
-    return (row.resources.memoryGB ?? 0) * GB;
   }
 
   rowDiskCommitment(row: SandboxRow, allocations = new Map<string, number>()): number {
@@ -273,6 +290,16 @@ export class AdmissionController {
       budget = Math.min(budget, this.cfg.tenancy.tenantMemoryMaxBytes);
     }
     return Math.max(0, budget);
+  }
+
+  /**
+   * Bytes by which live sandboxes exceed the memory budget right now; 0 when they fit. Only
+   * measured admission can go into debt on its own (sandboxes grow after they are admitted);
+   * the other policies get there only by a budget that was lowered under running sandboxes.
+   */
+  memoryDebtBytes(rows: SandboxRow[]): number {
+    const committed = rows.reduce((sum, row) => sum + this.rowMemoryCommitment(row), 0);
+    return Math.max(0, committed - this.memoryBudgetBytes());
   }
 
   private cpuBudgetCores(): number {
@@ -361,8 +388,10 @@ export class AdmissionController {
       hostCpus: this.host.cpus(),
       loadAvg1: this.host.loadavg1(),
       pressureAvg10: this.host.cpuPressureAvg10(),
+      // Sparse admission budgets real blocks: the operator's quota when there is one, and
+      // never more than the state volume can actually hold.
       diskCapacity: this.cfg.admission.diskMode === "sparse"
-        ? Math.min(capacityBytes, this.cfg.admission.storageQuotaBytes!) : capacityBytes,
+        ? Math.min(capacityBytes, this.cfg.admission.storageQuotaBytes ?? Number.POSITIVE_INFINITY) : capacityBytes,
       diskAllocated: allocatedBytes,
       diskById: allocatedById ?? new Map(),
       scratchUsed: this.readScratchUsed(),

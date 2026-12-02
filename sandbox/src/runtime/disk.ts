@@ -95,7 +95,7 @@ export class SandboxDisks {
       } finally {
         fs.closeSync(fd);
       }
-      await runOk("mkfs.ext4", ["-q", "-F", "-m", "0", temporary]);
+      await runOk("mkfs.ext4", ["-q", "-F", "-m", "0", "-E", THIN_MKFS_OPTIONS, temporary]);
       fs.renameSync(temporary, image);
     } finally {
       fs.rmSync(temporary, { force: true });
@@ -107,7 +107,7 @@ export class SandboxDisks {
     const layout = this.layout(id);
     fs.mkdirSync(layout.mountpoint, { recursive: true });
     if (!fs.existsSync(layout.image)) await this.createImage(layout.image, diskGB);
-    if (!this.mounted(id)) await mountLoop(layout.image, layout.mountpoint);
+    if (!this.mounted(id)) await mountLoop(layout.image, layout.mountpoint, `nosuid,nodev,${THIN_MOUNT_OPTIONS}`);
     fs.mkdirSync(layout.upper, { recursive: true });
     fs.mkdirSync(layout.work, { recursive: true });
     await this.migrateLegacyLayout(id, layout);
@@ -126,6 +126,27 @@ export class SandboxDisks {
     await runOk("cp", ["-a", "--", `${legacyUpper}/.`, layout.upper]);
     fs.rmSync(legacyUpper, { recursive: true, force: true });
     fs.rmSync(legacyWork, { recursive: true, force: true });
+  }
+
+  /**
+   * Hand the blocks of deleted files back to the host. A sparse image only ever grows on its
+   * own: ext4 forgets a deleted file's blocks, but the image file keeps them allocated until
+   * the filesystem says they are free. Returns the bytes the host got back.
+   *
+   * An optimization, never a step anything depends on: a filesystem that is not mounted, a
+   * host filesystem that cannot punch holes, or a trim that takes too long all return 0.
+   */
+  async trim(id: string): Promise<number> {
+    const { image, mountpoint } = this.layout(id);
+    if (!this.mounted(id)) return 0;
+    try {
+      const before = fs.statSync(image).blocks * 512;
+      const trimmed = await run("fstrim", [mountpoint], { timeout: TRIM_TIMEOUT_MS });
+      if (trimmed.code !== 0) return 0;
+      return Math.max(0, before - fs.statSync(image).blocks * 512);
+    } catch {
+      return 0;
+    }
   }
 
   async unmount(id: string): Promise<void> {
@@ -262,15 +283,29 @@ export class SandboxDisks {
 }
 
 /**
+ * A sparse ext4 image should cost the host what is written to it, not what it could hold.
+ * By default mkfs zeroes the journal and the kernel later zeroes every inode table, which
+ * allocated 139 MB for an empty 20 GiB image and 542 MB for a 100 GiB one (measured, kernel
+ * 6.8). Neither is needed on a file that starts as one hole: unwritten blocks already read as
+ * zeros, which is exactly the state both passes exist to create. With these options the same
+ * images allocate about 5 MB, so a large quota is free until it is used.
+ */
+const THIN_MKFS_OPTIONS = "lazy_itable_init=1,lazy_journal_init=1,nodiscard";
+/** Keeps the kernel from zeroing inode tables in the background after the mount. */
+const THIN_MOUNT_OPTIONS = "noinit_itable";
+/** A trim is bookkeeping; one that hangs must not hold a stop. */
+const TRIM_TIMEOUT_MS = 20_000;
+
+/**
  * `mount -o loop`, on any host. A container's /dev is a copy of the host's taken when the
  * container started, while the kernel creates loop devices on demand: mount can pick a free
  * device that has no node here and fail with "failed to setup loop device". Create the node
  * first. Another mount can claim that device in between, so a failure is retried a few times.
  */
-async function mountLoop(image: string, mountpoint: string): Promise<void> {
+async function mountLoop(image: string, mountpoint: string, options: string): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     await ensureFreeLoopNode();
-    const mounted = await run("mount", ["-t", "ext4", "-o", "loop,nosuid,nodev", image, mountpoint]);
+    const mounted = await run("mount", ["-t", "ext4", "-o", `loop,${options}`, image, mountpoint]);
     if (mounted.code === 0) return;
     if (attempt >= 3 || !mounted.stderr.includes("loop device")) {
       throw new Error(`mount ${image} failed (${mounted.code}): ${mounted.stderr.trim()}`);

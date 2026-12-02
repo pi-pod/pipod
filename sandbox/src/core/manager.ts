@@ -31,6 +31,7 @@ import { packDir, unpackDir } from "../archive/pack.js";
 import { CgroupTree, type Cgroup, type ExtendedCgroupStats, type TenantCgroup } from "../runtime/cgroup.js";
 import { INIT_PATH, Runtime, findInitBinary } from "../runtime/crun.js";
 import { SandboxDisks } from "../runtime/disk.js";
+import { ensureSwap, hostSwap } from "../runtime/swap.js";
 import { Network, netnsPath, resolveEgress } from "../runtime/netns.js";
 import { mountOverlay, unmountOverlay, unmountOverlayVerified } from "../runtime/overlay.js";
 import { AdmissionController, type ReservationKind, type ReservationRow, type RuntimeProbeResult } from "./admission.js";
@@ -89,6 +90,14 @@ const ARCHIVE_KEY = /\/upper-([0-9a-f]{64})\.tar\.zst$/;
 const GB = 1024 ** 3;
 /** Terminal journal rows older than this are purged by housekeeping. */
 const JOURNAL_RETENTION_MS = 7 * 24 * 3_600_000;
+/** How often a running sandbox's deleted blocks are handed back to the host. */
+const TRIM_INTERVAL_MS = 60 * 60_000;
+/**
+ * State-volume free space at which thin-provisioned sandboxes are paused. Quotas bound each
+ * workspace but, under sparse admission, not their sum; below this the next writes would
+ * fail for every sandbox at once and for this service's own database.
+ */
+const DISK_EXHAUSTED_BYTES = 1 * GB;
 
 /** Cleanup completed while the create still owns its sandbox queue. */
 class CreateStartFailure extends Error {
@@ -248,6 +257,13 @@ export class Manager {
   private readonly usageHeartbeats = new Map<string, { day: string; fingerprint: string }>();
   private readonly clock: () => number;
   private readonly statSyncFn: (path: string) => fs.Stats;
+  /** When each running sandbox's workspace was last trimmed; in memory, so a restart trims early. */
+  private readonly trimmedAt = new Map<string, number>();
+  private trimming = false;
+  /** Frozen sandboxes waiting for their memory to be paged out; see {@link pageOut}. */
+  private pagingOut: Promise<void> = Promise.resolve();
+  /** Set while the state volume is too full to let thin-provisioned sandboxes keep writing. */
+  private diskExhausted = false;
 
   constructor(
     private readonly cfg: Config,
@@ -353,6 +369,16 @@ export class Manager {
   }
   private bundleDir(id: string): string {
     return path.join(this.dir(id), "bundle");
+  }
+
+  /**
+   * Kernel limits for one sandbox on this host as it is now. Whether its memory can leave RAM
+   * is read at each call, so swap an operator adds later reaches the next launch; the isolated
+   * small profile never swaps (its tenant parent forbids it).
+   */
+  private limitsOf(guarantee: Required<ResourceSpec>, ceiling: ResourceSpec) {
+    const swappable = !this.singleton.enabled && hostSwap().totalBytes > 0;
+    return limitsFor(guarantee, ceiling, this.cfg.maxPids, swappable);
   }
 
   /** The cgroup a sandbox was actually placed at; legacy flat layout when the row has none. */
@@ -549,6 +575,8 @@ export class Manager {
     for (const dir of Object.values(this.cfg.paths)) fs.mkdirSync(dir, { recursive: true });
     this.cgroups.ensure({ memoryBytes: this.cfg.fleet.memoryBytes, cpu: this.cfg.fleet.cpu },this.singleton.enabled);
     phase("cgroups", { rows: this.store.all().length });
+    const swap = await ensureSwap(this.cfg.swap, this.cfg.stateDir, (message) => this.log.info(message));
+    phase("swap", { swapBytes: swap.totalBytes });
     if (this.cfg.hostBackend === "boat") {
       // Observable at every boot so an uncapped boat host can never pass as configured:
       // boat mode already fails closed at config load when the memory cap is missing.
@@ -626,13 +654,13 @@ export class Manager {
             throw new Error("small VM retained process has wrong tenant placement");
           this.applyTenantLimits(row.ownerKey);
           if(!this.cgroupFor(row).applyLimitsVerified(
-            limitsFor(resolveGuarantee(this.cfg,row.resources),row.ceiling,this.cfg.maxPids)).ok)
+            this.limitsOf(resolveGuarantee(this.cfg,row.resources),row.ceiling)).ok)
             throw new Error("small VM retained process limits not verified");
         }else{
           const tenant = this.tenantOf(row);
           if (tenant && row.cgroupRel) this.ensureTenantLimitsTolerant(row.ownerKey!, row.id);
           this.cgroupFor(row).applyLimits(
-            limitsFor(resolveGuarantee(this.cfg, row.resources), row.ceiling, this.cfg.maxPids),
+            this.limitsOf(resolveGuarantee(this.cfg, row.resources), row.ceiling),
           );
         }
         this.log.info({ sandbox: row.id, tier: row.tier }, "adopted running sandbox after restart");
@@ -726,11 +754,11 @@ export class Manager {
           if(!row.ownerKey || row.cgroupRel!==`/pps/tenant-${row.ownerKey}/${id}`)
             throw new Error("small VM interrupted runtime has wrong tenant placement");
           this.applyTenantLimits(row.ownerKey);
-          if(!this.cgroupFor(row).applyLimitsVerified(limitsFor(resolveGuarantee(this.cfg,row.resources),row.ceiling,this.cfg.maxPids)).ok)
+          if(!this.cgroupFor(row).applyLimitsVerified(this.limitsOf(resolveGuarantee(this.cfg,row.resources),row.ceiling)).ok)
             throw new Error("small VM interrupted runtime limits not verified");
         }else{
           if (row.ownerKey) this.ensureTenantLimitsTolerant(row.ownerKey, id);
-          this.cgroupFor(row).applyLimits(limitsFor(resolveGuarantee(this.cfg, row.resources), row.ceiling, this.cfg.maxPids));
+          this.cgroupFor(row).applyLimits(this.limitsOf(resolveGuarantee(this.cfg, row.resources), row.ceiling));
         }
         this.store.setTier(id, "hot", { stoppedAt: null, error: null });
         this.admission.commit(reservation.operationId);
@@ -824,6 +852,88 @@ export class Manager {
     } catch (err) {
       this.log.warn({ err }, "housekeeping failed");
     }
+    void this.trimLongestUntrimmed();
+  }
+
+  /**
+   * A stop trims the workspace it unmounts, but a sandbox that runs for days would otherwise
+   * hold every block it ever freed. One sandbox per pass, the one trimmed longest ago, keeps
+   * this background work and never a burst.
+   */
+  private async trimLongestUntrimmed(now = Date.now()): Promise<void> {
+    if (this.trimming) return;
+    const due = this.store.all()
+      .filter((row) => (row.tier === "hot" || row.tier === "warm") && !this.transitioning.has(row.id))
+      .map((row) => ({ id: row.id, at: this.trimmedAt.get(row.id) ?? 0 }))
+      .filter((entry) => now - entry.at >= TRIM_INTERVAL_MS)
+      .sort((a, b) => a.at - b.at)[0];
+    if (!due) return;
+    this.trimming = true;
+    try {
+      this.trimmedAt.set(due.id, now);
+      const returned = await this.disks.trim(due.id);
+      if (returned > 0) this.log.debug({ sandbox: due.id, bytes: returned }, "returned freed workspace blocks to the host");
+    } finally {
+      this.trimming = false;
+    }
+  }
+
+  /**
+   * Record what every live sandbox holds right now, for measured admission. The reaper calls
+   * this on its tick; other admission policies do not read it, so they skip the work.
+   */
+  sampleWorkingSets(now = Date.now()): void {
+    if (this.cfg.admission.memoryMode !== "measured") return;
+    for (const row of this.store.all()) {
+      if (row.tier !== "hot" && row.tier !== "warm") continue;
+      const cgroup = this.cgroupFor(row);
+      if (cgroup.exists()) this.admission.workingSets.observe(row.id, cgroup.workingSetBytes(), now);
+    }
+  }
+
+  /**
+   * Pause thin-provisioned sandboxes while the state volume is nearly full, and let them
+   * resume once it is not. Each workspace has a quota, but sparse admission lets the quotas
+   * add up to more than the volume: without this, the sandbox that fills the last gigabyte
+   * breaks every workspace filesystem on the host and this service's own database with it.
+   * Pausing loses nothing: processes and files stay as they are, and work resumes on the
+   * next touch after an operator frees space (delete or archive sandboxes, grow the volume).
+   *
+   * Returns whether the host is currently in that state.
+   */
+  async guardStateVolume(): Promise<boolean> {
+    if (this.cfg.admission.diskMode !== "sparse") return false;
+    let free: number;
+    try {
+      const volume = fs.statfsSync(this.cfg.paths.sandboxes);
+      free = volume.bavail * volume.bsize;
+    } catch {
+      return this.diskExhausted;
+    }
+    if (this.diskExhausted) {
+      // Twice the floor before resuming, so one freed file does not flap every sandbox.
+      if (free >= DISK_EXHAUSTED_BYTES * 2) {
+        this.diskExhausted = false;
+        this.log.warn({ freeBytes: free }, "state volume has room again; paused sandboxes resume on their next use");
+        return false;
+      }
+    } else {
+      if (free >= DISK_EXHAUSTED_BYTES) return false;
+      this.diskExhausted = true;
+      this.log.error({ freeBytes: free }, "state volume nearly full; pausing running sandboxes until space is freed");
+    }
+    // Every pass while exhausted, so a sandbox that finished starting meanwhile is paused too.
+    for (const row of this.store.all()) {
+      if (row.tier !== "hot" || this.transitioning.has(row.id)) continue;
+      try {
+        // Deleted-but-untrimmed blocks may be all the room that is needed.
+        await this.disks.trim(row.id);
+        await this.freeze(row.id);
+      } catch (err) {
+        this.log.warn({ err, sandbox: row.id }, "could not pause sandbox on a full state volume");
+      }
+    }
+    return true;
   }
 
   /* ---------------------------------------------------------------- create */
@@ -1531,6 +1641,8 @@ export class Manager {
       }
       this.admission.setPhase(operationId, "launch");
       await this.launch(this.mustGet(id),opts.signal);
+      // A workspace just mounted has nothing to give back yet; its first trim is an interval away.
+      this.trimmedAt.set(id, Date.now());
       this.store.setTier(id, "hot", { stoppedAt: null, error: null });
       this.store.touch(id);
       if (ownReservation) this.admission.commit(operationId);
@@ -1686,7 +1798,7 @@ export class Manager {
     }
     try{
       const verified = cgroup.applyLimitsVerified(
-        limitsFor(resolveGuarantee(this.cfg, row.resources), row.ceiling, this.cfg.maxPids),
+        this.limitsOf(resolveGuarantee(this.cfg, row.resources), row.ceiling),
       );
       if (!verified.ok) {
         // A ceiling the kernel did not accept is not an admitted sandbox (§6.2).
@@ -1824,12 +1936,17 @@ export class Manager {
       cgroup.killAll();
       await this.runtime.delete(id);
     }
+    this.admission.workingSets.forget(id);
+    this.trimmedAt.delete(id);
     if(this.observations){
       await unmountOverlayVerified(this.mergedDir(id));
+      await this.disks.trim(id);
       await this.disks.unmountVerified(id);
       await this.network.destroyVerified(id,row.netIndex);
     }else{
       await unmountOverlay(this.mergedDir(id));
+      // A stopped workspace keeps only the blocks its files occupy.
+      await this.disks.trim(id);
       await this.disks.unmount(id);
       await this.network.destroy(id,row.netIndex);
     }
@@ -1864,17 +1981,43 @@ export class Manager {
       return false;
     }
     cgroup.freeze();
-    cgroup.reclaim(cgroup.stats().memoryCurrent);
-    // WARM keeps its memory reservation: a frozen process still owns its pages (§3.3).
+    // WARM before the memory is paged out: that takes seconds for a large sandbox, and a
+    // request arriving meanwhile must find a sandbox it knows to thaw, not a frozen "hot" one.
     this.store.setTier(id, "warm");
     this.meter({ kind: "frozen", sandboxId: id, ownerKey: row.ownerKey, runtimeGeneration: row.runtimeGeneration });
     this.log.debug({ sandbox: id }, "froze sandbox to warm tier");
     this.metrics.recordSandboxOp("freeze", "ok");
+    this.pagingOut = this.pagingOut.then(() => this.pageOut(id)).catch(() => undefined);
     return true;
+  }
+
+  /**
+   * Ask the kernel to move a frozen sandbox's memory out of RAM. One sandbox at a time: each
+   * request occupies a worker thread until the kernel is done.
+   *
+   * Under ceiling and floor admission WARM keeps its reservation regardless: a frozen process
+   * still owns its pages (§3.3). Measured admission charges what is left afterwards, so
+   * memory the kernel paged out is available to other sandboxes as soon as it is.
+   */
+  private async pageOut(id: string): Promise<void> {
+    const row = this.store.get(id);
+    if (row?.tier !== "warm") return;
+    const cgroup = this.cgroupFor(row);
+    if (!cgroup.exists()) return;
+    await cgroup.reclaim(cgroup.stats().memoryCurrent);
+    // Thawed meanwhile: it is in use again, and the next sample says what it needs.
+    if (this.store.get(id)?.tier === "warm") this.admission.workingSets.reset(id, cgroup.workingSetBytes());
   }
 
   private async thaw(id: string): Promise<void> {
     if(this.observations?.held())throw conflict("shadow execution custody is unresolved");
+    if (this.diskExhausted) {
+      // See guardStateVolume: resuming would let the sandbox write the volume's last blocks.
+      throw capacityDenied(
+        { reason: "disk_capacity", resource: "disk", unit: "bytes", required: DISK_EXHAUSTED_BYTES, available: 0, retryable: true, retryAfterMs: 30_000 },
+        "this host's storage is nearly full, so running sandboxes are paused; delete or archive sandboxes, or add state-volume capacity",
+      );
+    }
     const row = this.mustGet(id);
     const cgroup = this.cgroupFor(row);
     if (cgroup.exists() && cgroup.isFrozen()) cgroup.thaw();
@@ -2419,12 +2562,12 @@ export class Manager {
         diskBytes: newDiskGB * GB,
       });
       const cgroup = this.cgroupFor(row);
-      const oldLimits = limitsFor(guarantee, row.ceiling, this.cfg.maxPids);
+      const oldLimits = this.limitsOf(guarantee, row.ceiling);
       try {
         // Reversible first: cgroup limits can be put back, a grown ext4 image cannot shrink.
         if (cgroup.exists()) {
           this.admission.setPhase(operationId, "cgroup");
-          const verified = cgroup.applyLimitsVerified(limitsFor(guarantee, nextCeiling, this.cfg.maxPids));
+          const verified = cgroup.applyLimitsVerified(this.limitsOf(guarantee, nextCeiling));
           if (!verified.ok) {
             cgroup.applyLimits(oldLimits);
             throw conflict(
@@ -2579,9 +2722,13 @@ export class Manager {
         maxShape: maximumShape(this.cfg),
         standardShape: standardShape(this.cfg),
         resize: { memoryGrowOnline: true, memoryShrink: false, diskGrowOnline: true, diskShrink: false },
-        memoryAdmission: this.cfg.admission.memoryMode,
+        // On the wire a host either sets ceilings aside or guarantees floors (see wire.ts).
+        memoryAdmission: this.cfg.admission.memoryMode === "ceiling" ? "ceiling" : "floor",
         ...(this.cfg.hostBackend === "boat" ? { boat: true } : {}),
-        ...(this.cfg.admission.diskMode === "sparse" ? { diskAdmission: "sparse" as const, storageQuotaBytes: this.cfg.admission.storageQuotaBytes! } : {}),
+        ...(this.cfg.admission.diskMode === "sparse" ? {
+          diskAdmission: "sparse" as const,
+          ...(this.cfg.admission.storageQuotaBytes !== null ? { storageQuotaBytes: this.cfg.admission.storageQuotaBytes } : {}),
+        } : {}),
         ownerIdentity: true,
         tenantCgroups: true,
         tenantLimits: {
@@ -3141,7 +3288,8 @@ export class Manager {
     if(this.observations?.held())return;
     const row = this.store.get(sandboxId);
     if (!row) return;
-    if (row.tier === "warm") void this.thaw(sandboxId);
+    // A refused thaw (see guardStateVolume) is reported on the next request, not here.
+    if (row.tier === "warm") void this.thaw(sandboxId).catch(() => undefined);
     this.store.touch(sandboxId);
   }
 

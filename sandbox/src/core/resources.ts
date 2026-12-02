@@ -50,14 +50,26 @@ export function assertSupportedShape(cfg: Config, requested?: ResourceSpec): voi
   throw unsupportedShape(asked, max);
 }
 
+/**
+ * What measured admission charges a sandbox it has not observed yet: the booting sandbox, and
+ * the first seconds of a running one. Agent pods measured a p95 working set of 0.87 GiB, so
+ * 1 GiB admits a typical pod at what it will turn out to need; a sandbox that needs more is
+ * charged more as soon as it shows it.
+ */
+export const UNOBSERVED_MEMORY_BYTES = 1 * GB;
+
 /** Bytes a sandbox with this ceiling must have admitted under the configured memory policy. */
 export function memoryReservationBytes(
   cfg: Config,
   guarantee: Required<ResourceSpec>,
   ceiling: ResourceSpec,
 ): number {
+  const ceilingBytes = (ceiling.memoryGB ?? cfg.maximums.memoryGB) * GB;
   if (cfg.admission.memoryMode === "floor") return guarantee.memoryGB * GB;
-  return (ceiling.memoryGB ?? cfg.maximums.memoryGB) * GB;
+  if (cfg.admission.memoryMode === "measured") {
+    return Math.min(ceilingBytes, Math.max(guarantee.memoryGB * GB, UNOBSERVED_MEMORY_BYTES));
+  }
+  return ceilingBytes;
 }
 
 /** Fixed reclaim/admission floor; callers can only select the separate ceiling. */
@@ -108,22 +120,44 @@ export function normalizeResourcePolicy(
 /**
  * Every sandbox receives the fixed floor: cpu becomes a weight the kernel honors only under
  * contention and memory becomes reclaim protection. The caller-selected ceiling is a hard cap.
+ *
+ * `swappable` says whether this sandbox's anonymous memory can leave RAM (the host has swap
+ * and the sandbox may use it). It decides what happens just below the ceiling:
+ *  - swappable: `memory.high` sits a little under `memory.max`, so a sandbox nearing its
+ *    ceiling is throttled while the kernel pages its cold memory out, and is killed only if
+ *    it also exhausts its swap allowance (one more ceiling's worth);
+ *  - not swappable: both stay at the ceiling. With nowhere to put a page, throttling would
+ *    only turn a prompt out-of-memory kill into a long stall followed by the same kill.
  */
 export function limitsFor(
   guarantee: Required<ResourceSpec>,
   ceiling: ResourceSpec,
   maxPids: number,
+  swappable = false,
 ): CgroupLimits {
   const memLow = guarantee.memoryGB * GB;
-  const memHigh = ceiling.memoryGB ? ceiling.memoryGB * GB : null;
+  const memMax = ceiling.memoryGB ? ceiling.memoryGB * GB : null;
   return {
     cpuWeight: Math.round(guarantee.cpu * 100),
     cpuMaxCores: ceiling.cpu ?? null,
     memoryLow: memLow,
-    memoryHigh: memHigh,
-    memoryMax: memHigh,
+    memoryHigh: memMax !== null && swappable ? memMax - throttleBandBytes(memMax) : memMax,
+    memoryMax: memMax,
+    // A sandbox may hold as much again in swap as its ceiling, never an unbounded share of
+    // what every sandbox on the host has to share. Left alone when there is nothing to share.
+    ...(swappable ? { memorySwapMax: memMax } : {}),
     pidsMax: maxPids,
   };
+}
+
+/**
+ * 5% of the ceiling, kept between 64 and 256 MiB: room to page out before the hard cap.
+ * Whole mebibytes, because the kernel stores limits in pages and a limit it had to round
+ * would not read back as the value that was set.
+ */
+function throttleBandBytes(ceilingBytes: number): number {
+  const MB = 1024 ** 2;
+  return Math.min(256, Math.max(64, Math.floor((ceilingBytes * 0.05) / MB))) * MB;
 }
 
 export interface AdmissionVerdict {
