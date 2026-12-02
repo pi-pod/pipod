@@ -33,7 +33,7 @@ fairness, and the usage feed. All control-plane routes below need the master tok
 
 | Doc | Covers |
 |---|---|
-| [`docs/capacity-admission.md`](docs/capacity-admission.md) | four budgets, ceiling/floor mode, `GET /v1/capacity`, typed errors, quarantine |
+| [`docs/capacity-admission.md`](docs/capacity-admission.md) | four budgets, ceiling/floor/measured admission, swap, thin workspaces, `GET /v1/capacity`, typed errors, quarantine |
 | [`docs/usage-feed.md`](docs/usage-feed.md) | `GET /v1/usage`, events, ack, outbox bounds |
 | [`docs/tenancy-cpu.md`](docs/tenancy-cpu.md) | owner identity, tenant cgroups, `PUT /v1/tenants/:userKey/cpu-grant` |
 | [`docs/operations-idempotency.md`](docs/operations-idempotency.md) | `operationKey`, fingerprint, `GET`/`DELETE /v1/operations/:key` |
@@ -44,7 +44,9 @@ New env knobs:
 
 | Variable | Default |
 |---|---|
-| `PI_POD_SANDBOX_MEMORY_ADMISSION` | `ceiling` |
+| `PI_POD_SANDBOX_MEMORY_ADMISSION` | `ceiling` (`floor`, `measured`; self-hosted Compose sets `measured`) |
+| `PI_POD_SANDBOX_SWAP_GB` | `0` (leave host swap alone; `auto` or a size keeps a zswap-fronted swap file on the state volume) |
+| `PI_POD_SANDBOX_STORAGE_QUOTA_GB` | unset (sparse disk admission budgets against the state volume; required on boat hosts) |
 | `PI_POD_SANDBOX_MEMORY_BUDGET_GB` | unset (derives `min(total - reserve, fleet cap)`) |
 | `PI_POD_SANDBOX_MAX_CONCURRENT_ARCHIVES` | `2` |
 | `PI_POD_SANDBOX_MAX_CONCURRENT_TRANSITIONS` | `8` |

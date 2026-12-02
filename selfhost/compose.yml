@@ -195,9 +195,9 @@ services:
       # The registry below, where selfhost/upgrade publishes the pod base image.
       PI_POD_SANDBOX_IMAGE_MIRROR: 127.0.0.1:5000/pipod
       # Largest pod a launch may ask for; the sandbox below enforces the same ceiling.
-      POD_MAX_CPU: ${POD_MAX_CPU:-8}
+      POD_MAX_CPU: ${POD_MAX_CPU:-64}
       POD_MAX_MEMORY_GB: ${POD_MAX_MEMORY_GB:-24}
-      POD_MAX_DISK_GB: ${POD_MAX_DISK_GB:-20}
+      POD_MAX_DISK_GB: ${POD_MAX_DISK_GB:-100}
     # Every interface, for clients on other machines. Pods do not need it: they use `pods`.
     ports:
       - "8080:8080"
@@ -238,10 +238,20 @@ services:
       PI_POD_SANDBOX_FLEET_CPU: ${PI_POD_SANDBOX_FLEET_CPU:-auto}
       PI_POD_SANDBOX_RESERVE_MEMORY_GB: ${PI_POD_SANDBOX_RESERVE_MEMORY_GB:-3}
       PI_POD_SANDBOX_RESERVE_CPU: ${PI_POD_SANDBOX_RESERVE_CPU:-0.5}
+      # A pod is admitted against what it uses, not what it may use: memory by its recent
+      # working set, disk by the blocks its files occupy. So a large ceiling costs nothing
+      # until it is used, and the host runs as many pods as actually fit. `ceiling` and
+      # `committed` go back to reserving every pod's whole ceiling. See "Sizing" in the guide.
+      PI_POD_SANDBOX_MEMORY_ADMISSION: ${PI_POD_SANDBOX_MEMORY_ADMISSION:-measured}
+      PI_POD_SANDBOX_DISK_ADMISSION: ${PI_POD_SANDBOX_DISK_ADMISSION:-sparse}
+      # Where idle pod memory goes instead of staying in RAM: a swap file on the state
+      # volume, compressed in memory first. `auto` sizes it from this host and leaves a host
+      # that already has swap alone; 0 never touches host swap.
+      PI_POD_SANDBOX_SWAP_GB: ${PI_POD_SANDBOX_SWAP_GB:-auto}
       # Kernel-enforced ceiling on each sandbox, from the same .env values as the server's.
-      PI_POD_SANDBOX_MAX_CPU: ${POD_MAX_CPU:-8}
+      PI_POD_SANDBOX_MAX_CPU: ${POD_MAX_CPU:-64}
       PI_POD_SANDBOX_MAX_MEMORY_GB: ${POD_MAX_MEMORY_GB:-24}
-      PI_POD_SANDBOX_MAX_DISK_GB: ${POD_MAX_DISK_GB:-20}
+      PI_POD_SANDBOX_MAX_DISK_GB: ${POD_MAX_DISK_GB:-100}
     volumes:
       - sandbox_state:/state
       - /sys/fs/cgroup:/sys/fs/cgroup:rw

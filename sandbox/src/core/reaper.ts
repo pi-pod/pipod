@@ -18,6 +18,15 @@ const MINUTE = 60_000;
 export const TENANT_PRESSURE_USAGE_RATIO = 0.9;
 
 /**
+ * How long a sandbox must have gone untouched before memory debt may freeze it. A pod whose
+ * agent is working, or that has a client attached, refreshes its activity at least every two
+ * minutes, so five minutes of silence means nobody is waiting on it: freezing then pauses
+ * nothing anyone would notice, while freezing sooner could strand a model reply in a paused
+ * process.
+ */
+const QUIET_BEFORE_DEBT_FREEZE_MS = 5 * MINUTE;
+
+/**
  * One loop over SQLite timers (§6.2). The service is always up, so these windows are honored
  * exactly rather than "whenever a launcher next runs".
  */
@@ -80,6 +89,10 @@ export class Reaper {
         this.lastHousekeeping = now;
         this.log.info("resume clock gap detected; rebased idle/archive timers");
       }
+      // Before anything is admitted or shed this tick: what live sandboxes hold now, and
+      // whether the state volume can still take their writes.
+      if (typeof this.manager.sampleWorkingSets === "function") this.manager.sampleWorkingSets(now);
+      if (typeof this.manager.guardStateVolume === "function") await this.manager.guardStateVolume();
       const maxArchives = this.cfg.admission?.maxConcurrentArchives ?? 2;
       // Sandboxes whose cgroup CPU moved this tick: the same veto the idle stop honours, kept
       // for the pressure path so relief never kills quiet-but-active work (§3.3).
@@ -217,7 +230,34 @@ export class Reaper {
         .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
       await this.shedOne("host", pressure, byIdle, (r) => this.genuinelyIdle(r, now));
     }
+    await this.relieveOvercommitment(now, busy);
     await this.relieveTenantPressure(now, busy);
+  }
+
+  /**
+   * Measured admission admits against what sandboxes have needed, so sandboxes that grow
+   * together can come to need more than the budget. That shows up here as memory debt, long
+   * before the kernel's fleet cap has to act, and it is answered by retiring what nobody is
+   * using: freeze the longest-quiet sandbox (its cold memory is paged out and stops
+   * counting), then stop genuinely idle ones.
+   *
+   * Debt is the expected cost of overcommitting, not an emergency, so unlike host pressure it
+   * never touches a sandbox that was active in the last few minutes. Work in progress is
+   * left to the kernel, which slows it by paging rather than pausing it; new launches are
+   * refused until the debt is gone.
+   */
+  private async relieveOvercommitment(now: number, busy: ReadonlySet<string>): Promise<void> {
+    if (this.cfg.admission?.memoryMode !== "measured") return;
+    const debtBytes = this.manager.admission?.memoryDebtBytes(this.store.all()) ?? 0;
+    if (debtBytes <= 0) return;
+    const quiet = this.store
+      .all()
+      .filter((r) => !busy.has(r.id) && !this.manager.isTransitioning(r.id) &&
+        now - r.lastActivityAt >= QUIET_BEFORE_DEBT_FREEZE_MS)
+      .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+    // Nothing to retire is the normal state of a busy host in debt; say nothing.
+    if (!quiet.some((r) => r.tier === "hot" || (r.tier === "warm" && this.genuinelyIdle(r, now)))) return;
+    await this.shedOne("overcommitted", debtBytes, quiet, (r) => this.genuinelyIdle(r, now));
   }
 
   /**

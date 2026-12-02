@@ -12,11 +12,11 @@ the later step that lets other machines and the phone apps in.
 
 You need a Linux host with **8 GB of RAM** and cgroup v2 (the default on current Debian and
 Ubuntu), Docker with the Compose plugin, `git`, `openssl`, and Node 22.19 or later (for the
-CLI). Pods may use the host's memory and CPU less a reserve kept for everything else, and
-a standard pod (2 vCPU / 4 GiB) needs its whole 4 GiB of that, so 8 GB runs one standard pod
-at a time and 16 GB runs three. A 4 GB host works with smaller pods — see
-[Sizing](#sizing-the-host-and-the-pod-shape). On Debian stable, whose own `nodejs` is
-still 20:
+CLI). Pods may use the host's memory and CPU less a reserve kept for everything else. A pod
+is charged for the memory it actually uses, not for its 4 GiB ceiling, so how many run at
+once depends on what they are doing: an agent pod typically holds under 1 GiB. A 4 GB host
+works with a smaller reserve — see [Sizing](#sizing-the-host-and-the-pod-shape). On Debian
+stable, whose own `nodejs` is still 20:
 
 ```bash
 apt-get update && apt-get install -y ca-certificates curl git openssl
@@ -249,6 +249,12 @@ upgrade past it warns about drift. Run `selfhost/upgrade --apply-zitadel` once t
 you have [gone public](#going-public), set `SERVER_URL` in `.env` first: the dashboard signs in
 back to that address, and Zitadel refuses any address it was not given.
 
+An install from before pods were admitted on what they use switches to that on its first
+upgrade: more pods fit, ceilings up to 64 vCPU / 100 GiB of disk may be requested, and the
+sandbox gives the host a swap file if it has less swap than a small pod host should (see
+[Sizing](#sizing-the-host-and-the-pod-shape), which also has the three `.env` lines that keep
+the old behaviour). Running pods and their workspaces are unaffected beyond the restart.
+
 Likewise, signing in with a code where no browser opens needs the device-code grant on the
 `pipod-cli` app, which installs from before it lack: `upgrade` reports `app pipod-cli
 grantTypes differs` until you run `selfhost/upgrade --apply-zitadel`. Until then `pipod login`
@@ -431,51 +437,110 @@ A Docker memory limit on the sandbox service would **not** bound sandboxes: crun
 places each sandbox's cgroup at the host cgroup root, outside the container's scope.
 Two settings in `.env` do the real work:
 
-- `PI_POD_SANDBOX_RESERVE_MEMORY_GB` / `_CPU` (default 3 GB / 0.5) — what admission keeps
-  back for Postgres, Zitadel and the server: it refuses to commit guarantees beyond
+- `PI_POD_SANDBOX_RESERVE_MEMORY_GB` / `_CPU` (default 3 GB / 0.5) — what the sandbox keeps
+  back for Postgres, Zitadel and the server. The memory budget for pods is
   `host total − reserve`.
 - `PI_POD_SANDBOX_FLEET_MEMORY_GB` / `_CPU` (default `auto`, the same `host total −
   reserve`) — a kernel-enforced ceiling on the whole sandbox subtree. This is what stops a
   bursting sandbox from reclaiming memory out of the services on the machine that also
   holds `SECRETS_KEK`. Set a number instead to hold pods to less.
 
-Admission is a promise, not a measurement: it commits each live sandbox's whole memory
-ceiling against that budget and refuses anything that does not fit; exact fits are admitted.
-So a host runs as many pods as their *shapes* fit, whether or not they are busy — and a pod
-holds its share until it stops (on its own after 15 idle minutes; `pipod stop` or
-`pipod archive` at once). The budget is the host's total less the reserve, and the largest
+### What a pod costs the host
+
+A pod's shape is a set of **ceilings**, enforced by the kernel. What the host sets aside for
+it is what it uses:
+
+- **Memory.** Admission charges each running pod the most it has needed in the last ten
+  minutes plus room to grow (a quarter more, at least 256 MiB), never less than 0.5 GiB and
+  never more than its ceiling. A pod that was just launched and has not been measured yet
+  counts as 1 GiB. A launch is refused, as *"the server is full"*, when those charges do not
+  leave room for the 1 GiB a new pod counts as — so a host runs as many pods as actually
+  fit, and a pod with an 8 GiB ceiling that is using 600 MiB holds about 900 MiB of it.
+- **CPU.** A pod's CPU is a cap, never a reservation. Idle cores go to whoever asks; under
+  contention every user's pods together get an equal share.
+- **Disk.** A workspace is a sparse filesystem as large as the pod's disk ceiling. It
+  occupies the blocks its files do (about 5 MB when empty, whatever the ceiling), and
+  deleted files give their blocks back when the pod stops and hourly while it runs.
+
+Because ceilings cost nothing until they are used, the defaults are generous and the largest
 pod anyone may launch is yours to set in `.env`:
 
-- `POD_MAX_CPU` / `POD_MAX_MEMORY_GB` / `POD_MAX_DISK_GB` — the per-pod ceiling,
-  default 8 vCPU / 24 GiB / 20 GiB. Compose hands the same values to the server, which
-  bounds each launch, and to the sandbox, which writes them into each sandbox's
-  cgroup and disk quota. A larger CPU or disk request is lowered to the ceiling
-  with a warning. Memory up to the standard 4 GiB is lowered the same way, so the
-  default shape still launches under a smaller ceiling; a request for more memory
-  than the ceiling is refused, never shrunk.
+- `POD_MAX_CPU` / `POD_MAX_MEMORY_GB` / `POD_MAX_DISK_GB` — the per-pod ceiling, default
+  64 vCPU / 24 GiB / 100 GiB. Compose hands the same values to the server, which bounds each
+  launch, and to the sandbox, which writes them into each sandbox's cgroup and disk quota. A
+  larger CPU or disk request is lowered to the ceiling with a warning. Memory up to the
+  standard 4 GiB is lowered the same way; a request for more memory than the ceiling is
+  refused, never shrunk.
 
-The ceiling bounds what a launch may ask for; the standard pod stays 2 vCPU / 4 GiB. A
-pod's CPU is a cap, not a reservation, so the 8 vCPU ceiling suits any host. Its memory is
-reserved in full, so the 24 GiB ceiling needs a host of 32 GB or more. On a smaller host,
-set `POD_MAX_MEMORY_GB` to what one pod can get, as below: a request above the budget can
-never be admitted, and it is refused as a full server rather than as too large.
-
-| Host | `.env` | Admission budget | Pods |
-| --- | --- | --- | --- |
-| 16 GB / 8 vCPU | `POD_MAX_MEMORY_GB=12` | 12.1 GiB, 7.5 cores (measured on a 15.1 GiB host) | three at 2 vCPU / 4 GiB |
-| 8 GB / 4 vCPU | `POD_MAX_MEMORY_GB=4` | about 4.7 GiB, 3.5 cores | one at 2 vCPU / 4 GiB |
-| 4 GB / 2 vCPU | `PI_POD_SANDBOX_RESERVE_MEMORY_GB=1.5`, `POD_MAX_CPU=1`, `POD_MAX_MEMORY_GB=2` | about 2.3 GiB, 1.5 cores | one at 1 vCPU / 2 GiB |
-
-A bigger machine takes bigger pods the same way: raise the ceiling in `.env` (the fleet
-ceiling grows with the host on its own). Each launch asks for the org or template shape, up
-to that ceiling. To run more, smaller pods — or to make a larger shape the default — set it
-once in the org defaults. They apply to every project; a project's own `.pi-pod/config.json`
-reaches the server only through a template, which the launcher offers to create:
+The ceiling bounds what a launch may ask for; the standard pod stays 2 vCPU / 4 GiB. To make
+a larger shape the default, or a smaller one, set it once in the org defaults. They apply to
+every project; a project's own `.pi-pod/config.json` reaches the server only through a
+template, which the launcher offers to create:
 
 ```bash
-pipod settings org set resources.memoryGB 2
-pipod settings org set resources.cpu 1
+pipod settings org set resources.memoryGB 8
+pipod settings org set resources.cpu 4
 ```
+
+### When pods need more than the host has
+
+Pods are admitted on what they use, so pods that all grow at once can come to need more
+than the budget. Three things happen, in this order, and none of them touches a pod that is
+doing work:
+
+1. **Idle memory leaves RAM.** The sandbox keeps a swap file on its state volume
+   (`PI_POD_SANDBOX_SWAP_GB`, default `auto`: this host's RAM, at most 16 GiB, at most a
+   tenth of the volume), with the kernel's compressed cache (zswap) in front of it. A pod
+   may hold as much again in swap as its memory ceiling. A pod nobody has touched for ten
+   minutes is frozen and its memory paged out; it resumes on the next keystroke or request,
+   in a fraction of a second. Under memory debt that happens after five quiet minutes.
+2. **New launches wait.** While running pods need more than the budget, a launch is refused
+   until they need less.
+3. **Busy pods slow down.** A pod near its memory ceiling, or a host near the fleet ceiling,
+   is throttled while the kernel pages out its coldest memory. A pod is killed for memory
+   only when it exceeds its own ceiling and swap allowance together, or when all pods
+   together have exhausted the fleet ceiling and the swap; the kernel then kills inside the
+   sandbox subtree, never outside it. A pod can never take memory from Postgres, Zitadel or
+   the server.
+
+Swap is host-wide: once the sandbox has turned it on, the kernel may also page out idle
+memory of other processes on the machine. The sandbox creates its swap file only when the
+host has less swap than `auto` (or your number) asks for, and never turns swap off. To stop
+using it, set `PI_POD_SANDBOX_SWAP_GB=0`, run `selfhost/upgrade`, then on the host:
+
+```bash
+swapoff "$(docker volume inspect -f '{{.Mountpoint}}' pipod_sandbox_state)/swap/sandboxes.swap"
+```
+
+`docker compose down -v` cannot remove the state volume while that file is active swap; run
+the `swapoff` first. Without any swap (yours or the sandbox's) everything above still holds
+except the first step: idle memory stays in RAM, and a pod that reaches its ceiling is killed
+rather than slowed.
+
+Disk works the same way. Quotas bound each workspace but may add up to more than the volume,
+so the sandbox watches the volume itself: it refuses launches that would leave less than
+`PI_POD_SANDBOX_RESERVE_DISK_GB` (default 5) free, and if free space ever falls under 1 GiB
+it pauses running pods — nothing is lost — until you delete or archive pods or grow the
+volume, after which they resume on their next use.
+
+To reserve instead of measure — every running pod's whole memory ceiling and disk quota,
+the behaviour before this — set `PI_POD_SANDBOX_MEMORY_ADMISSION=ceiling` and
+`PI_POD_SANDBOX_DISK_ADMISSION=committed`, and `PI_POD_SANDBOX_SWAP_GB=0` to leave host swap
+alone. Then a host runs as many pods as their *shapes* fit, a 24 GiB ceiling needs a host of
+32 GB or more, and `POD_MAX_DISK_GB` should go back to what the volume can hold for every
+pod at once.
+
+How many pods fit therefore depends on the work, not the shape. As a guide, agent pods have
+measured working sets of 0.3–0.9 GiB, which admission counts as roughly 0.5–1.2 GiB each:
+
+| Host | `.env` | Memory budget | Agent pods at once (estimate) | Under `ceiling`, 4 GiB pods |
+| --- | --- | --- | --- | --- |
+| 16 GB / 8 vCPU | — | about 12 GiB, 7.5 cores | about ten | three |
+| 8 GB / 4 vCPU | — | about 4.7 GiB, 3.5 cores | about four | one |
+| 4 GB / 2 vCPU | `PI_POD_SANDBOX_RESERVE_MEMORY_GB=1.5` | about 2.3 GiB, 1.5 cores | about two | none |
+
+Measured on a 4 GB / 4 vCPU host with a 1 GB reserve: three idle pods with 4 GiB ceilings
+launched back to back and a fourth 15 seconds later, where `ceiling` admits none.
 
 What the host currently believes is one request away, and it is the fastest way
 to read a refused launch:
@@ -635,7 +700,8 @@ brings your existing pods' workspaces up under the new sandbox.
 | `pipod login` signs in to pipod.dev, or Zitadel says the client is unknown | The CLI is pointed at another server: `pipod login --server <this server>`. A server that predates sign-in discovery needs `--issuer` and `PI_POD_OIDC_CLIENT_ID`. |
 | Every launch of a template still runs its bake script live | The variant failed to build: the server log says why (`derived image … build failed`). A bake script that needs a secret or the workspace fails in the build; move that step to the init script. After three failures the next attempt waits ten minutes. |
 | `the image mirror is private` on launch | The base image was not published — the server was started without `selfhost/upgrade`. Run it. A failed pull is remembered for ten minutes. |
-| A launch fails with *"the server is full"*, or the server log says `provisioning failed: … (507)` | Running pods hold the whole budget, or the launch asked for more memory than the whole budget holds. Stop a pod (`pipod stop`), lower the default shape or `POD_MAX_MEMORY_GB`, or grow the host — [Sizing](#sizing-the-host-and-the-pod-shape). |
+| A launch fails with *"the server is full"*, or the server log says `provisioning failed: … (507)` | Running pods are using the memory budget, or several were launched within seconds of each other (an unmeasured pod counts as 1 GiB for its first seconds: retry). Stop a pod (`pipod stop`) or grow the host. If the message names disk, the sandbox's volume is nearly full: delete or archive pods — [Sizing](#sizing-the-host-and-the-pod-shape). |
+| A running pod stops responding and `pipod attach` says the host's storage is nearly full | Under 1 GiB is free on the sandbox's volume, so running pods are paused. Free space (`pipod gc`, delete or archive pods, grow the volume); pods resume on their next use — [Sizing](#when-pods-need-more-than-the-host-has). |
 | A launch fails with `memoryGB … exceeds this deployment's … per-sandbox limit` | The org, template or launch asked for more memory than `POD_MAX_MEMORY_GB`. Ask for less, or raise it in `.env` and run `selfhost/upgrade` — [Sizing](#sizing-the-host-and-the-pod-shape). |
 | A `.pi-pod/config.json` `resources` block changes nothing | A project layer only reaches the server through a template. Answer `y` to the launcher's *create template* prompt, or set the shape once in the org defaults: `pipod settings org set resources.memoryGB 2`. |
 | `pod transport supervisor stayed alive but did not connect` | Inspect the callback probe and daemon log. `callback-reachable` (including unauthenticated HTTP 401) proves only HTTP reachability, not an authenticated WebSocket or Pi readiness. The probe uses `PUBLIC_URL`'s actual scheme/port and skips DNS for IP literals. Check the callback URL, upgrade/credential errors, or a `10.79.0.0/24` collision with the host's networks; see [transport recovery](../server/docs/pod-transport.md). A live daemon is preserved to reconnect. |

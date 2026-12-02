@@ -32,6 +32,7 @@ const Schema = z.object({
   PI_POD_SANDBOX_OBSERVATION_KEY_PATH: z.string().optional(),
   PI_POD_SANDBOX_OBSERVATION_KEY_ID: z.string().optional(),
   PI_POD_SANDBOX_DISK_ADMISSION: z.enum(["committed", "sparse"]).default("committed"),
+  /** Sparse admission's aggregate budget. Unset budgets against the state volume itself. */
   PI_POD_SANDBOX_STORAGE_QUOTA_GB: z.coerce.number().positive().optional(),
   PI_POD_SANDBOX_SPARSE_MIN_DISK_GB: z.coerce.number().min(0.125).default(0.25),
 
@@ -69,9 +70,17 @@ const Schema = z.object({
    * Memory admission policy. `ceiling` reserves each live sandbox's full memory ceiling
    * (the cost plan's initial native-fleet policy: six 4 GiB workloads fit a 24 GiB budget,
    * eight do not). `floor` is the legacy behaviour that only reserved the 0.5 GiB reclaim
-   * floor and let ceilings overcommit.
+   * floor and let ceilings overcommit. `measured` charges each live sandbox what it has
+   * recently needed (see core/working-set.ts), so a ceiling costs nothing until it is used;
+   * it always runs under a kernel fleet cap.
    */
-  PI_POD_SANDBOX_MEMORY_ADMISSION: z.enum(["ceiling", "floor"]).default("ceiling"),
+  PI_POD_SANDBOX_MEMORY_ADMISSION: z.enum(["ceiling", "floor", "measured"]).default("ceiling"),
+  /**
+   * Swap this service provides for sandboxes, in GiB: a file on the state volume fronted by
+   * zswap, so cold and frozen sandbox memory is compressed or paged out instead of pinned.
+   * `auto` sizes it from the host. Unset or 0 leaves the host's swap exactly as it is.
+   */
+  PI_POD_SANDBOX_SWAP_GB: z.union([z.literal("auto"), z.coerce.number().nonnegative()]).default(0),
   /**
    * Explicit memory-admission budget in GiB. Unset derives `min(total − reserve, fleet cap)`;
    * set it to the validated safe threshold for the host class rather than stacking reserves.
@@ -229,9 +238,12 @@ export interface Config {
   reserveDiskBytes: number;
   pressureThreshold: number;
   fleet: { memoryBytes: number | null; cpu: number | null };
+  /** Swap file the service maintains; `null` leaves host swap alone. */
+  swap: { bytes: number | "auto" } | null;
   admission: {
-    memoryMode: "ceiling" | "floor";
+    memoryMode: "ceiling" | "floor" | "measured";
     diskMode: "committed" | "sparse";
+    /** Sparse aggregate budget; `null` budgets against the state volume. */
     storageQuotaBytes: number | null;
     sparseMinDiskBytes: number;
     /** Explicit budget; `null` derives from host total, reserve and fleet cap. */
@@ -331,8 +343,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       unknownSandboxEnv(env).length)throw new Error("small-v1 disk bytes or environment unsupported");
   }
   const stateDir = path.resolve(e.PI_POD_SANDBOX_STATE_DIR);
-  if (e.PI_POD_SANDBOX_DISK_ADMISSION === "sparse" && e.PI_POD_SANDBOX_STORAGE_QUOTA_GB === undefined) {
-    throw new Error("sparse disk admission requires PI_POD_SANDBOX_STORAGE_QUOTA_GB");
+  if (e.PI_POD_SANDBOX_HOST_BACKEND === "boat" && e.PI_POD_SANDBOX_DISK_ADMISSION === "sparse" &&
+      e.PI_POD_SANDBOX_STORAGE_QUOTA_GB === undefined) {
+    // A boat's quota is the published storage allowance, never whatever the vendor disk holds.
+    throw new Error("sparse disk admission on a boat host requires PI_POD_SANDBOX_STORAGE_QUOTA_GB");
   }
   if (e.PI_POD_SANDBOX_HOST_BACKEND === "boat") {
     // Boat capability implies a pinned per-user host: a hostname default here would boot
@@ -417,8 +431,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     reserveCpu: e.PI_POD_SANDBOX_RESERVE_CPU,
     reserveDiskBytes: Math.round(e.PI_POD_SANDBOX_RESERVE_DISK_GB * 1024 ** 3),
     pressureThreshold: e.PI_POD_SANDBOX_PRESSURE_THRESHOLD,
+    swap: e.PI_POD_SANDBOX_SWAP_GB === "auto" ? { bytes: "auto" }
+      : e.PI_POD_SANDBOX_SWAP_GB > 0 ? { bytes: Math.round(e.PI_POD_SANDBOX_SWAP_GB * 1024 ** 3) } : null,
     fleet: {
-      memoryBytes: fleetLimit(e.PI_POD_SANDBOX_FLEET_MEMORY_GB, os.totalmem() / 1024 ** 3, e.PI_POD_SANDBOX_RESERVE_MEMORY_GB, 1024 ** 3),
+      // Measured admission overcommits ceilings on purpose, so the kernel must bound what the
+      // fleet can take from the rest of the host: an uncapped fleet becomes `auto` there.
+      memoryBytes: fleetLimit(
+        e.PI_POD_SANDBOX_MEMORY_ADMISSION === "measured" && e.PI_POD_SANDBOX_FLEET_MEMORY_GB === 0 ? "auto" : e.PI_POD_SANDBOX_FLEET_MEMORY_GB,
+        os.totalmem() / 1024 ** 3, e.PI_POD_SANDBOX_RESERVE_MEMORY_GB, 1024 ** 3),
       cpu: fleetLimit(e.PI_POD_SANDBOX_FLEET_CPU, os.cpus().length, e.PI_POD_SANDBOX_RESERVE_CPU, 1),
     },
     admission: {

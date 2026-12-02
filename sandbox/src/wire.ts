@@ -312,6 +312,12 @@ export interface ResourcesResponse {
 
 export const CAPACITY_CONTRACT_VERSION = 1 as const;
 
+/**
+ * What a host promises a sandbox, as placement needs to know it: `ceiling` hosts have set the
+ * whole ceiling aside, `floor` hosts guarantee only the floor and let ceilings overcommit.
+ * A host running measured admission is a `floor` host on the wire: it too guarantees the
+ * floor and nothing more, however it decides what else fits.
+ */
 export type MemoryAdmissionMode = "ceiling" | "floor";
 
 export interface CapacityCapabilities {

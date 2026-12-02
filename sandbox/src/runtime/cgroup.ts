@@ -15,6 +15,8 @@ export interface CgroupLimits {
   memoryHigh?: number | null;
   /** memory.max: hard OOM ceiling. */
   memoryMax?: number | null;
+  /** memory.swap.max: how much of the sandbox's memory may live in swap. `null` = max. */
+  memorySwapMax?: number | null;
   pidsMax?: number;
 }
 
@@ -103,6 +105,23 @@ function readPressureAvg10(file: string): number {
   }
 }
 
+/**
+ * Memory a cgroup holds that the kernel cannot simply drop: everything charged to it less
+ * the page cache backed by files, reclaimable slab, and pages already written to swap that
+ * only linger in the swap cache. This is what the cgroup needs to keep running at its present
+ * size, and unlike `memory.current` it does not grow to the ceiling just because a build
+ * read a lot of files. tmpfs and shared memory count: they have no file to fall back on.
+ */
+export function workingSetBytes(dir: string): number {
+  const stat = readKeyed(path.join(dir, "memory.stat"));
+  const current = readNumber(path.join(dir, "memory.current"));
+  const droppable =
+    Math.max(0, (stat.get("file") ?? 0) - (stat.get("shmem") ?? 0)) +
+    (stat.get("slab_reclaimable") ?? 0) +
+    (stat.get("swapcached") ?? 0);
+  return Math.max(0, current - droppable);
+}
+
 function enableControllers(dir: string): void {
   const available = fs.readFileSync(path.join(dir, "cgroup.controllers"), "utf8").split(/\s+/);
   const wanted = CONTROLLERS.filter((c) => available.includes(c)).map((c) => `+${c}`);
@@ -188,6 +207,11 @@ export class CgroupTree {
 
   hostPressure(): number {
     return readPressureAvg10(path.join(this.root, "memory.pressure"));
+  }
+
+  /** Working set of every sandbox together; see {@link workingSetBytes}. */
+  fleetWorkingSetBytes(): number {
+    return workingSetBytes(this.scopeDir);
   }
 }
 
@@ -333,6 +357,11 @@ export class Cgroup {
     if (limits.memoryMax !== undefined) {
       tryWrite(f("memory.max"), limits.memoryMax === null ? "max" : String(Math.round(limits.memoryMax)));
     }
+    // Not a critical limit: a kernel without swap accounting has no such file, and then there
+    // is no swap for the sandbox to overuse either.
+    if (limits.memorySwapMax !== undefined) {
+      tryWrite(f("memory.swap.max"), limits.memorySwapMax === null ? "max" : String(Math.round(limits.memorySwapMax)));
+    }
     if (limits.pidsMax !== undefined) tryWrite(f("pids.max"), String(Math.round(limits.pidsMax)));
   }
 
@@ -415,9 +444,22 @@ export class Cgroup {
   /**
    * Best-effort: without swap or zswap the kernel has nowhere to put anonymous pages and
    * answers EAGAIN, so WARM's RAM saving is a deployment property, not a guarantee (§14.3).
+   *
+   * Asynchronous because with swap the kernel does the work inside this write: paging out a
+   * few gibibytes takes seconds, which the service's event loop cannot spend.
    */
-  reclaim(bytes: number): boolean {
-    return tryWrite(path.join(this.dir, "memory.reclaim"), String(Math.round(bytes)));
+  async reclaim(bytes: number): Promise<boolean> {
+    try {
+      await fs.promises.writeFile(path.join(this.dir, "memory.reclaim"), String(Math.round(bytes)));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** See {@link workingSetBytes}. A cgroup that is gone holds nothing. */
+  workingSetBytes(): number {
+    return this.exists() ? workingSetBytes(this.dir) : 0;
   }
 
   procs(): number[] {
