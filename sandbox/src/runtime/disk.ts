@@ -290,9 +290,9 @@ export class SandboxDisks {
  * zeros, which is exactly the state both passes exist to create. With these options the same
  * images allocate about 5 MB, so a large quota is free until it is used.
  */
-const THIN_MKFS_OPTIONS = "lazy_itable_init=1,lazy_journal_init=1,nodiscard";
+export const THIN_MKFS_OPTIONS = "lazy_itable_init=1,lazy_journal_init=1,nodiscard";
 /** Keeps the kernel from zeroing inode tables in the background after the mount. */
-const THIN_MOUNT_OPTIONS = "noinit_itable";
+export const THIN_MOUNT_OPTIONS = "noinit_itable";
 /** A trim is bookkeeping; one that hangs must not hold a stop. */
 const TRIM_TIMEOUT_MS = 20_000;
 
@@ -302,7 +302,7 @@ const TRIM_TIMEOUT_MS = 20_000;
  * device that has no node here and fail with "failed to setup loop device". Create the node
  * first. Another mount can claim that device in between, so a failure is retried a few times.
  */
-async function mountLoop(image: string, mountpoint: string, options: string): Promise<void> {
+export async function mountLoop(image: string, mountpoint: string, options: string): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     await ensureFreeLoopNode();
     const mounted = await run("mount", ["-t", "ext4", "-o", `loop,${options}`, image, mountpoint]);
@@ -314,6 +314,13 @@ async function mountLoop(image: string, mountpoint: string, options: string): Pr
 }
 
 async function ensureFreeLoopNode(): Promise<void> {
+  // losetup needs the control node before it can name a free device. A host that has not
+  // loaded the loop driver yet has neither; where the tools to fix that are absent, losetup
+  // reports the problem itself.
+  if (!fs.existsSync("/dev/loop-control")) {
+    await run("modprobe", ["loop"]).catch(() => undefined);
+    await run("mknod", ["-m", "0660", "/dev/loop-control", "c", "10", "237"]).catch(() => undefined);
+  }
   const device = (await runOk("losetup", ["--find"])).trim();
   const name = path.basename(device);
   if (!/^loop\d+$/.test(name) || fs.existsSync(device)) return;

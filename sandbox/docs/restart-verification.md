@@ -37,8 +37,9 @@ temporary extraction and content hashing only if:
 
 - its blob, diff_id and media type match the current verified mapping;
 - its uncompressed size fits the current per-layer limit;
-- it is less than six hours old (future timestamps are misses too);
-- the live tree's metadata fingerprint matches.
+- the live tree's metadata fingerprint matches;
+- and either it is less than six hours old (future timestamps are misses too), or the
+  layer was sealed and every file in it still is (below).
 
 The fingerprint includes paths, types, modes, owners, sizes, inodes, link counts,
 mtime and ctime; normal filesystem writes, link changes and xattr changes invalidate
@@ -52,6 +53,56 @@ matching receipts after a successful content check, and durably removes a receip
 when corruption is found, so restarting cannot resurrect it. Receipt age is bounded
 independently of the timer: repeated restarts cannot postpone content verification.
 Changing either fingerprint/digest algorithm requires a new cache namespace/version.
+
+## Sealed layers
+
+A receipt younger than six hours stands in for contents nobody has read since. That bound
+is what made every restart after a long stop pay full verification again, and a host
+restored from a file-level snapshot paid it on every start, because restored files get new
+inodes and timestamps and no fingerprint can match.
+
+The layer store therefore lives in a filesystem the service owns: `<state>/layers.ext4`, a
+sparse ext4 image formatted with fs-verity and loop-mounted at `<state>/layers`
+(`src/images/layer-volume.ts`). Inode numbers and timestamps are inside the image, so they
+survive however the host moves the file. Before a layer's contents are compared with the
+tree rebuilt from its verified blob, every regular file in it is sealed with fs-verity
+(`src/images/seal.ts`, helper `pps-seal`): the file can no longer be written, and the
+kernel checks every block read from it against a hash tree built at that moment. A file
+cannot be unsealed, only replaced, and replacing it changes the fingerprint. The receipt
+records `sealed: true`.
+
+A sealed receipt does not expire. At boot the layer is accepted without reading its
+contents when the fingerprint matches **and** the kernel reports every regular file as
+still sealed (`statx`, no file or hash-tree reads). A layer with an unsealed file is verified
+in full like any other.
+What the six-hour bound guarded is now enforced on every read: a block that rots after
+verification returns an I/O error to whoever reads it, never different bytes. The six-hour
+scrub still reads every layer, treats that I/O error as a mismatch, and drops the receipt
+so the next pull or boot rebuilds the layer from its blob.
+
+Unchanged: compressed blobs stay on the state volume beside the image and are hashed in
+full at every boot, and every stored ref still passes the gate. The image is a cache;
+deleting `layers.ext4` while the service is stopped rebuilds every layer from the blobs.
+
+The volume is used only when this host can provide it (loop devices, fs-verity, an
+`mkfs.ext4` that knows the feature). Otherwise, and while sandboxes adopted across a
+restart still run on layer directories, the store works on directories exactly as before.
+The first start on the volume drops the old layer directories and re-extracts every layer
+from its blob. An image that exists but cannot be mounted (after one `e2fsck -fy`) fails
+the boot rather than fall back, because a fallback would rebuild directories the image
+then hides.
+
+Measured on kernel 6.8 with 13 layers (33,000 files, 1.6 GiB extracted, 466 MiB of blobs),
+`image-verify` in the boot log:
+
+| Case | Layer directories | Sealed volume |
+| --- | --- | --- |
+| Restart, receipts 7 h old | 29–47 s | 0.8 s |
+| The same with the page cache dropped | 34.8 s | 1.4 s |
+| State directory copied file by file, then started | 25.4 s (receipts fresh) | 2.3 s (receipts 7 h old) |
+| Restart, receipts fresh | 1.0 s | 1.3 s |
+
+What remains in every sealed case is hashing the compressed blobs.
 
 ## Verification and deployment
 

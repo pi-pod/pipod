@@ -3,4 +3,5 @@ dist/
 *.tsbuildinfo
 .state/
 bin/pps-init
+bin/pps-seal
 artifacts/
