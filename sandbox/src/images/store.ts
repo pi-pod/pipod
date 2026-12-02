@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { assertLayerNotMounted, fileDigest, layerTreeDigest, layerTreeFingerprint, verifyDiffDigest } from "./integrity.js";
 import { LayerVerificationCache } from "./verification-cache.js";
+import { isSealed, sealTree } from "./seal.js";
 import { open, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
@@ -42,6 +43,15 @@ function parseDigest(digest: string): { algorithm: string; hex: string } {
   const match = DIGEST_PATTERN.exec(digest);
   if (!match) throw new Error(`invalid OCI digest: ${digest}`);
   return { algorithm: match[1]!.toLowerCase(), hex: match[2]!.toLowerCase() };
+}
+
+/**
+ * A layer that is not there, or whose sealed contents the kernel refuses to return because
+ * they no longer match their seal (EIO). Either way it is not healthy, and is rebuilt.
+ */
+function isMissingOrUnreadable(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "EIO";
 }
 
 async function isDirectory(location: string): Promise<boolean> {
@@ -531,7 +541,8 @@ export class OciImageStore implements ImageStore {
       try {
         content = await layerTreeDigest(this.layerDir(digest));
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        // A sealed layer with a rotten block fails the read itself; that is a mismatch too.
+        if (!isMissingOrUnreadable(error)) throw error;
       }
       if (this.#verifiedLayers.get(digest) !== verified) continue;
       if (content === verified.content) {
@@ -565,7 +576,11 @@ export class OciImageStore implements ImageStore {
       if (receipt?.blobDigest === descriptor.digest && receipt.mediaType === mediaType &&
           receipt.uncompressedBytes <= maxBytes) {
         try {
-          if (await layerTreeFingerprint(target) === receipt.fingerprint) {
+          // The fingerprint shows nothing changed the tree through the filesystem. A sealed
+          // receipt must also find every file still sealed: that is what stands in for
+          // re-reading the contents, and a tree that is not is verified the long way.
+          if (await layerTreeFingerprint(target) === receipt.fingerprint &&
+              (receipt.sealed !== true || await isSealed(target))) {
             this.#verifiedLayers.set(digest, { content: receipt.content, fingerprint: receipt.fingerprint });
             emit(`using unchanged verified layer ${digest}`);
             return 0;
@@ -583,22 +598,29 @@ export class OciImageStore implements ImageStore {
       try {
         await extractLayerBlob(blobPath, mediaType, rebuilt);
         const expected = await layerTreeDigest(rebuilt);
+        // Seal first, verify second: the contents compared with `expected` below are then
+        // read through the seal, so what is sealed is exactly the bytes that passed.
+        // `false` (this filesystem cannot seal) leaves the layer verified by reading alone.
+        let sealed = false;
         let healthy = false;
         try {
+          sealed = await sealTree(target);
           const before = await layerTreeFingerprint(target);
           healthy = await layerTreeDigest(target) === expected && await layerTreeFingerprint(target) === before;
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        } catch (error) { if (!isMissingOrUnreadable(error)) throw error; }
         if (!healthy) {
           emit(`repairing extracted layer ${digest}`);
           await assertLayerNotMounted(target);
           await rm(target, { recursive: true, force: true });
           await rename(rebuilt, target);
+          sealed = await sealTree(target);
           if (await layerTreeDigest(target) !== expected) throw new Error(`layer repair verification failed: ${digest}`);
         }
         const fingerprint = await layerTreeFingerprint(target);
         await this.#verificationCache.write({
           version: 1, diffDigest: digest, blobDigest: descriptor.digest, mediaType,
           content: expected, fingerprint, uncompressedBytes: size, verifiedAt: Date.now(),
+          ...(sealed ? { sealed } : {}),
         });
         this.#verifiedLayers.set(digest, { content: expected, fingerprint });
         return size;

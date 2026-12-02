@@ -43,7 +43,8 @@ Infra owns an ordered, fail-closed boot prerequisite:
    reconciliation, the reaper, HTTP health or any API/WebSocket listener.
 
 The offline CLI exits nonzero on any failure. There is no readiness-bypass flag. It creates
-no loop devices, routes, firewall rules or listeners. It checks all cached refs and every
+no routes, firewall rules or listeners; it does mount the layer volume, on one loop device,
+because that is where the layers it checks live. It checks all cached refs and every
 local sandbox's pinned image layers, including stopped/error pods. An unavailable registry
 is not treated as readiness.
 
@@ -57,9 +58,13 @@ config/blob digest order and compression magic; absent metadata uses a **pinned 
 fetch, never a mutable-tag refresh. Missing/corrupt blobs are downloaded and digest-verified.
 Keep `STATE_DIR/images` compressed blobs and SQLite across snapshots. Do not mount the
 extracted layer cache or image metadata on tmpfs. Full verification pays temporary extraction
-space and I/O per unique layer, but a recent host-only verification receipt plus an unchanged
-tree fingerprint avoids repeating that work on restart. Compressed blobs are still hashed;
-receipts expire after six hours and content scrubbing refreshes or durably invalidates them.
+space and I/O per unique layer, but a host-only verification receipt plus an unchanged
+tree fingerprint avoids repeating that work on restart. Compressed blobs are still hashed.
+A receipt for a layer the kernel seals (fs-verity, in the layer volume `layers.ext4`) does not
+expire, and because that volume keeps its own inodes and timestamps the fingerprint also
+survives a host restored from a file-level snapshot; a receipt for an unsealed layer expires
+after six hours. Content scrubbing refreshes or durably invalidates receipts either way. Keep
+`STATE_DIR/layers.ext4` across snapshots as one sparse file.
 See [restart verification](restart-verification.md) for the trust boundary and cold/warm path.
 Image resolution re-checks each verified tree's fingerprint before
 launch — every entry's path, type, mode, owner, size, inode, link count, mtime and ctime,

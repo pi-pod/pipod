@@ -5,6 +5,7 @@ import { createLogger } from "./log.js";
 import { Store } from "./db/index.js";
 import { removeAbandonedImageBuilds } from "./images/derive.js";
 import { OciImageStore } from "./images/store.js";
+import { mountLayerVolume } from "./images/layer-volume.js";
 import { IMAGE_VERIFICATION_INTERVAL_MS } from "./images/verification-cache.js";
 import { createObjectStore } from "./archive/objectstore.js";
 import { CgroupTree } from "./runtime/cgroup.js";
@@ -66,6 +67,9 @@ export async function main(): Promise<void> {
     : null;
   observations?.reconcile(store.all(),bootId,cfg.hostId);
   if (observations) boot.mark("observations");
+  // Before the store reads a single layer: where layers live decides how they are verified.
+  const sealedLayers = await mountLayerVolume(cfg.stateDir, (message) => log.info(message));
+  boot.mark("layer-volume", { sealed: String(sealedLayers) });
   const ociImages = new OciImageStore({
     stateDir: cfg.stateDir,
     auth: cfg.registryAuth,

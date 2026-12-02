@@ -11,7 +11,7 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 cp -a dist "$STAGE/dist"
 mkdir "$STAGE/bin"
-cp bin/pps-init "$STAGE/bin/pps-init"
+cp bin/pps-init bin/pps-seal "$STAGE/bin/"
 cp package.json package-lock.json "$STAGE/"
 (cd "$STAGE" && npm ci --omit=dev --no-audit --no-fund
   # Fail packaging, rather than deployment, if native install scripts were suppressed

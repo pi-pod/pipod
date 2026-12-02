@@ -231,8 +231,11 @@ migration it needs. In order, `upgrade`:
 2. recreates the sandbox when its image changed — **this ends live sessions.**
    Workspaces are on the `sandbox_state` volume, so attaching again resumes each pod
    with its files; finish or detach long-running work before you upgrade. The sandbox
-   re-verifies every [pod image](#pod-images) it holds before it serves again, so a
-   host with several large ones takes a minute or more to come back;
+   checks every [pod image](#pod-images) it holds before it serves again. Image layers
+   live in a volume of their own (`layers.ext4` on the state volume) where the kernel
+   guards their contents, so this takes seconds, mostly re-hashing the compressed images.
+   The first upgrade onto this layout re-extracts every layer into that volume, which on a
+   host with many large images takes minutes, once;
 3. publishes the pod base image the new server launches from;
 4. runs `backup`, which dumps both databases into `selfhost/backups/` while the old
    server is still serving, and keeps the newest seven (`PIPOD_BACKUP_KEEP`). If the
@@ -283,6 +286,10 @@ An older release cannot run past a newer one's migrations: its server refuses to
 start against a database a newer release migrated, and says so in its log. Roll
 back with the dump the upgrade took first (see [Restore](#restore)), then check out
 the commit you upgraded from and run `selfhost/upgrade`.
+
+The sandbox's state volume needs nothing: an older sandbox ignores the layer volume and
+re-extracts its layers into directories from the same compressed images, and a newer one
+drops those again. Either direction costs one slow start and no workspace data.
 
 ## Running it
 
