@@ -58,6 +58,21 @@ never-shared, locally archived row keeps the old behaviour (object removed). Gar
 collecting objects therefore needs a global reference view, which only the control plane
 has.
 
+## Superseded objects of a never-shared sandbox
+
+Archiving a workspace that changed writes a new object; the row then points at that one and
+nothing can restore the object it replaced. For a row that was never shared, the host
+deletes those earlier objects: right after the newer archive is verified and committed, and
+in a daily housekeeping walk that also clears the copies earlier releases left behind
+(`pps_sandbox_operations_total{op="archive_superseded"}`). It deletes only objects older
+than the one the row points at, and only while that one is present, so a row restored from
+an old metadata snapshot never costs the newer archive. Deleting a never-shared sandbox
+removes all of its archive objects. A shared row's objects are untouched, as above, and so
+is everything in a store reached through the control-plane proxy.
+
+If a never-shared row points at an object that is gone, a restore takes the newest archive
+object under the sandbox's prefix and repoints the row at it.
+
 ## Usage events
 
 One `archived` event is emitted per successful archive; `detail.verify` is `backend` or

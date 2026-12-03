@@ -84,6 +84,7 @@ export type SandboxOp =
   | "delete"
   | "import"
   | "archive_orphan"
+  | "archive_superseded"
   | "reconcile_adopt"
   | "reconcile_stop";
 export type ReaperAction =

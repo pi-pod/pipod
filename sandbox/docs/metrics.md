@@ -80,7 +80,8 @@ prom-client default metrics.
 | `pps_host_memory_total_bytes` | gauge | |
 
 Sandbox `op` values: `create`, `start`, `stop`, `freeze`, `thaw`, `archive`, `restore`,
-`delete`, `import`, `reconcile_adopt`, `reconcile_stop`.
+`delete`, `import`, `archive_orphan`, `archive_superseded` (one per archive object deleted
+because its sandbox has a newer one), `reconcile_adopt`, `reconcile_stop`.
 
 Reaper `action` values: `idle_stop`, `freeze`, `archive`, `pressure_freeze`,
 `pressure_stop`, `cpu_veto`, `dr_snapshot`.

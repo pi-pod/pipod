@@ -92,6 +92,10 @@ const GB = 1024 ** 3;
 const JOURNAL_RETENTION_MS = 7 * 24 * 3_600_000;
 /** How often a running sandbox's deleted blocks are handed back to the host. */
 const TRIM_INTERVAL_MS = 60 * 60_000;
+/** How often housekeeping walks every sandbox looking for archive objects it has outlived. */
+const ARCHIVE_RETIREMENT_CYCLE_MS = 24 * 60 * 60_000;
+/** Sandboxes examined per housekeeping pass, so a large host spreads its listings out. */
+const ARCHIVE_RETIREMENT_BATCH = 20;
 /**
  * State-volume free space at which thin-provisioned sandboxes are paused. Quotas bound each
  * workspace but, under sparse admission, not their sum; below this the next writes would
@@ -260,6 +264,8 @@ export class Manager {
   /** When each running sandbox's workspace was last trimmed; in memory, so a restart trims early. */
   private readonly trimmedAt = new Map<string, number>();
   private trimming = false;
+  /** Sandbox ids still to examine in the current superseded-archive cycle, and when it began. */
+  private archiveRetirement: { pending: string[]; startedAt: number; running: boolean } = { pending: [], startedAt: 0, running: false };
   /** Frozen sandboxes waiting for their memory to be paged out; see {@link pageOut}. */
   private pagingOut: Promise<void> = Promise.resolve();
   /** Set while the state volume is too full to let thin-provisioned sandboxes keep writing. */
@@ -853,6 +859,84 @@ export class Manager {
       this.log.warn({ err }, "housekeeping failed");
     }
     void this.reclaimWorkspaceSpace();
+    void this.retireSupersededArchivesInTurn();
+  }
+
+  /**
+   * Delete the archive objects a sandbox has outlived and return the bytes freed.
+   *
+   * Every archive of a changed workspace is a new object, and the row points at only the
+   * latest. Nothing can restore the earlier ones, so each archive/restore cycle used to leave
+   * a full copy of the workspace behind for good. An object is removed only when all of this
+   * holds, which is what makes it certain no one else needs it:
+   *  - the row was never shared (imported, exported or held), so every object under its
+   *    prefix was written by this host for this sandbox;
+   *  - the object the row points at is present, so there is something newer to prefer;
+   *  - the object is older than that one. A newer object means this row is the stale side
+   *    (metadata restored from a snapshot, or an upload that lost its commit), and is kept.
+   * A store brokered by a control plane is left to it: that is where its retention lives.
+   *
+   * Call only while holding the sandbox's lifecycle slot, so no archive is in flight.
+   */
+  private async retireSupersededArchives(row: SandboxRow): Promise<number> {
+    if (this.objects.kind !== "local" && this.objects.kind !== "s3") return 0;
+    if (!row.archiveKey || row.archiveShared || row.hold) return 0;
+    const objects = (await this.objects.list(`${row.id}/`)).filter((object) => ARCHIVE_KEY.test(object.key));
+    const current = objects.find((object) => object.key === row.archiveKey);
+    if (!current) return 0;
+    let bytes = 0;
+    for (const object of objects) {
+      if (object.key === current.key || object.lastModified >= current.lastModified) continue;
+      await this.objects.delete(object.key);
+      bytes += object.size;
+      this.metrics.recordSandboxOp("archive_superseded", "ok");
+    }
+    if (bytes > 0) this.log.info({ sandbox: row.id, bytes }, "deleted superseded archive objects");
+    return bytes;
+  }
+
+  /**
+   * Delete every archive object of a never-shared sandbox that is itself being deleted: the
+   * one its row points at and any it had outlived that housekeeping has not reached yet.
+   * After the row is gone nothing would ever look under its prefix again.
+   */
+  private async deleteOwnArchives(row: SandboxRow): Promise<void> {
+    const keys = new Set([row.archiveKey!]);
+    if (this.objects.kind === "local" || this.objects.kind === "s3") {
+      for (const object of await this.objects.list(`${row.id}/`)) {
+        if (ARCHIVE_KEY.test(object.key)) keys.add(object.key);
+      }
+    }
+    for (const key of keys) await this.objects.delete(key);
+  }
+
+  /**
+   * The same for sandboxes that are not being archived right now: the copies left by every
+   * release before this one, and any whose deletion failed. A few sandboxes per pass, all
+   * of them once a day.
+   */
+  private async retireSupersededArchivesInTurn(now = Date.now()): Promise<void> {
+    const turn = this.archiveRetirement;
+    if (turn.running || (this.objects.kind !== "local" && this.objects.kind !== "s3")) return;
+    turn.running = true;
+    try {
+      if (turn.pending.length === 0) {
+        if (now - turn.startedAt < ARCHIVE_RETIREMENT_CYCLE_MS) return;
+        turn.startedAt = now;
+        turn.pending = this.store.all().filter((row) => row.archiveKey !== null).map((row) => row.id);
+      }
+      for (const id of turn.pending.splice(0, ARCHIVE_RETIREMENT_BATCH)) {
+        if (this.transitioning.has(id)) continue;
+        await this.serialize(id, async () => {
+          const row = this.store.get(id);
+          if (row && !this.transitioning.has(id)) await this.retireSupersededArchives(row);
+        });
+      }
+    } catch (err) {
+      this.log.warn({ err }, "archive housekeeping could not delete superseded objects");
+    } finally {
+      turn.running = false;
+    }
   }
 
   /**
@@ -1533,7 +1617,7 @@ export class Manager {
     });
   }
 
-  /** The newest workspace archive for an id; re-archiving leaves older objects behind. */
+  /** The newest workspace archive object for an id. */
   private async findArchive(
     id: string,
   ): Promise<{ key: string; sha256: string; size: number }> {
@@ -2224,6 +2308,13 @@ export class Manager {
         // Archived row + surviving image = quarantined disk in the capacity report.
         this.log.warn({ err, sandbox: id }, "archived, but local disk cleanup failed; disk stays charged");
       }
+      // The row now points at the new object, so the one it replaced can go. Failing to
+      // delete it costs space, never the archive; housekeeping tries again.
+      const archived = this.store.get(id);
+      if (archived) {
+        await this.retireSupersededArchives(archived).catch((err) =>
+          this.log.warn({ err, sandbox: id }, "archived, but the superseded archive object could not be deleted"));
+      }
       const size = packed?.size ?? 0;
       // Exactly one `archived` event per successful archive; verification is a detail of it.
       this.meter({
@@ -2293,9 +2384,9 @@ export class Manager {
     const download = `${staging}.tar.zst`;
     fs.mkdirSync(this.cfg.paths.spool, { recursive: true });
     try {
-      await this.objects.get(row.archiveKey, download);
+      const archive = await this.fetchArchive(row, download);
       const actual = await sha256File(download);
-      if (actual !== row.archiveSha256) {
+      if (actual !== archive.sha256) {
         throw conflict(
           `archive checksum mismatch for ${row.id}`,
           "the object store copy is corrupt; the local workspace was left untouched",
@@ -2309,6 +2400,7 @@ export class Manager {
       fs.rmSync(this.upperDir(row.id), { recursive: true, force: true });
       fs.mkdirSync(this.upperDir(row.id), { recursive: true });
       await unpackDir(download, this.upperDir(row.id));
+      if (archive.key !== row.archiveKey) this.store.setArchive(row.id, archive);
       // The previous idle-stop timestamp is why we archived, not why we are stopped
       // now. Leaving it in place makes the reaper treat a restore as still long-stopped
       // and pack the workspace again before start() can launch.
@@ -2320,6 +2412,29 @@ export class Manager {
     } finally {
       fs.rmSync(download, { force: true });
       fs.rmSync(staging, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Download the archive to restore, normally the object the row points at.
+   *
+   * A row can point at an object that is gone: sandbox metadata restored from a snapshot
+   * taken before the sandbox was last archived names the copy that archive superseded. For
+   * a never-shared sandbox every object under its prefix is its own workspace at some moment,
+   * so the newest one is restored instead, which is also the newest state there is. A shared
+   * row gets no such guess: which object it should have is the control plane's to say.
+   */
+  private async fetchArchive(row: SandboxRow, download: string): Promise<{ key: string; sha256: string; size: number }> {
+    const pointed = { key: row.archiveKey!, sha256: row.archiveSha256!, size: row.archiveSize! };
+    try {
+      await this.objects.get(pointed.key, download);
+      return pointed;
+    } catch (error) {
+      if (row.archiveShared || (await this.objects.head(pointed.key)) !== null) throw error;
+      const newest = await this.findArchive(row.id);
+      this.log.warn({ sandbox: row.id, missing: pointed.key, adopted: newest.key }, "archive object is gone; restoring the newest archive of this sandbox");
+      await this.objects.get(newest.key, download);
+      return newest;
     }
   }
 
@@ -2382,7 +2497,7 @@ export class Manager {
             this.metrics.recordSandboxOp("archive_orphan", "noop");
             this.log.info({ sandbox: id, key: row.archiveKey }, "deleted sandbox metadata; shared archive object retained");
           } else if (row.archiveKey) {
-            await this.objects.delete(row.archiveKey).catch(() => undefined);
+            await this.deleteOwnArchives(row).catch(() => undefined);
           }
           fs.rmSync(this.dir(id), { recursive: true, force: true });
           const clean = !this.disks.hasImage(id) && !fs.existsSync(this.dir(id));
