@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { ResumeClockGuard } from "./resume-clock.js";
@@ -16,6 +17,8 @@ const MINUTE = 60_000;
  * the reaper freezes/stops that tenant's idle sandboxes, well before the kernel cap fires.
  */
 export const TENANT_PRESSURE_USAGE_RATIO = 0.9;
+/** The same margin for all sandboxes together against the kernel fleet cap. */
+const FLEET_PRESSURE_USAGE_RATIO = 0.9;
 
 /**
  * How long a sandbox must have gone untouched before memory debt may freeze it. A pod whose
@@ -215,6 +218,7 @@ export class Reaper {
 
   /**
    * Freeze the longest-idle hot sandboxes first, then stop them — never OOM the service (§7.2).
+   * Only when memory is actually scarce (see {@link memoryIsScarce}), not merely stalling somewhere.
    * Every candidate must pass the same genuine-idleness test as a normal idle stop: no CPU
    * movement this tick and, for a stop, past its own idle window (or a warm sandbox that has
    * been silent for at least the warm window when it has no idle timeout). A sandbox awaiting a
@@ -223,7 +227,7 @@ export class Reaper {
    */
   private async relieveHostPressure(now: number = Date.now(), busy: ReadonlySet<string> = new Set()): Promise<void> {
     const pressure = this.cgroups.hostPressure();
-    if (pressure >= 0 && pressure >= this.cfg.pressureThreshold) {
+    if (pressure >= 0 && pressure >= this.cfg.pressureThreshold && this.memoryIsScarce()) {
       const byIdle = this.store
         .all()
         .filter((r) => !busy.has(r.id) && !this.manager.isTransitioning(r.id))
@@ -232,6 +236,24 @@ export class Reaper {
     }
     await this.relieveOvercommitment(now, busy);
     await this.relieveTenantPressure(now, busy);
+  }
+
+  /**
+   * Whether the stalls the kernel reports come from memory actually running out, for the host
+   * or for the sandboxes together. Pressure at the cgroup root also counts every task stalled
+   * against its *own* sandbox's ceiling, so the number alone cannot tell the two apart: one pod
+   * thrashing at 8 GiB on a host with 500 GB available reads 70%, and shedding for it froze
+   * other people's idle pods without freeing anything that pod could use. A freeze now pages
+   * the frozen sandbox out, so it is reserved for when that helps:
+   *  - the host has dipped into the memory this service was told to leave alone, or
+   *  - the sandboxes together are within a tenth of the kernel fleet cap.
+   * A sandbox short of memory inside its own ceiling is throttled and paged by the kernel there.
+   */
+  private memoryIsScarce(): boolean {
+    if (os.freemem() < this.cfg.reserveMemoryBytes) return true;
+    const cap = this.cfg.fleet?.memoryBytes ?? null;
+    if (cap === null || typeof this.cgroups.fleetWorkingSetBytes !== "function") return false;
+    return this.cgroups.fleetWorkingSetBytes() >= cap * FLEET_PRESSURE_USAGE_RATIO;
   }
 
   /**
