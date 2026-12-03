@@ -60,7 +60,8 @@ Deleting or replacing an archive deletes its index. Its chunks stay until the da
 collection: the host lists the store, reads every index in it (its own and other hosts'),
 and deletes the chunks under its own `_chunks/<host id>/` that no index lists and that are
 more than 24 hours old. It never runs while this host is packing an archive, and it deletes
-nothing if any index fails to read. Hosts sharing a store must have different
+nothing if any index fails to read or if the listing lacks an index one of this host's
+sandboxes points at: a listing that misses one index cannot be trusted about the rest. Hosts sharing a store must have different
 `PI_POD_SANDBOX_HOST_ID`s, as they already must for disaster-recovery snapshots.
 
 ## Archives written before
