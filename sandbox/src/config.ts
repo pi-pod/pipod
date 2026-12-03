@@ -110,6 +110,12 @@ const Schema = z.object({
    */
   PI_POD_SANDBOX_CLAMP_OVERSIZED_SHAPES: z.enum(["0", "1", "true", "false"]).default("0"),
   /**
+   * Store the large files that archived workspaces have in common once (docs/archive-sharing.md).
+   * Off by default for one reason: a release without this cannot restore the archives it
+   * writes, so an operator turns it on once rolling back is no longer on the table.
+   */
+  PI_POD_SANDBOX_ARCHIVE_DEDUP: z.enum(["0", "1", "true", "false"]).default("0"),
+  /**
    * cpu.max applied to a tenant parent when its allocator grant expires. Unset removes the
    * cap (equal parent weights and per-sandbox 2-vCPU ceilings still apply).
    */
@@ -290,6 +296,8 @@ export interface Config {
         secretKey: string;
         prefix: string;
       };
+  /** New archives share large files with the owner's other archives; existing ones are converted. */
+  archiveDedup: boolean;
   drIntervalMinutes: number;
   registryAuth?: { registry: string; username: string; password: string };
   /** Present only when scrapers must authenticate. Unset = private scrape, no auth. */
@@ -492,6 +500,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     apiHost: e.PI_POD_SANDBOX_API_HOST,
     privateEgress: e.PI_POD_SANDBOX_PRIVATE_EGRESS.split(",").map((s) => s.trim()).filter(Boolean),
     archive,
+    archiveDedup: e.PI_POD_SANDBOX_ARCHIVE_DEDUP === "1" || e.PI_POD_SANDBOX_ARCHIVE_DEDUP === "true",
     drIntervalMinutes: e.PI_POD_SANDBOX_DR_INTERVAL_MINUTES,
     registryAuth: (() => {
       if (!e.PI_POD_SANDBOX_REGISTRY_USERNAME || !e.PI_POD_SANDBOX_REGISTRY_PASSWORD) return undefined;

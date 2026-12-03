@@ -60,7 +60,7 @@ One sample per sandbox known to the host, sorted by sandbox id.
 | `oomEvents`, `oomKillEvents` | cumulative OOM counters |
 | `diskCommittedBytes` | full local quota commitment (0 when archived without a local image) |
 | `diskAllocatedBytes` | sparse blocks actually allocated on the host |
-| `archiveSizeBytes` | uploaded archive size, null when none |
+| `archiveSizeBytes` | size of the archive object the row points at, null when none. For an archive that shares large files this is its index, a few kilobytes ([archive-sharing.md](archive-sharing.md)) |
 | `lastActivityAt`, `stoppedAt` | ISO-8601 timestamps |
 | `cadence` | `"full"` per-poll detail, or `"heartbeat"` for a daily archived presence sample (optional; older servers ignore it) |
 | `cpuValid` | false when counters were not read from a cgroup for this sample (heartbeats, or no live runtime) |

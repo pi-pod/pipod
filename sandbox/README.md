@@ -56,6 +56,7 @@ New env knobs:
 | `PI_POD_SANDBOX_USAGE_EVENT_MAX_ROWS` / `PI_POD_SANDBOX_USAGE_EVENT_MAX_AGE_HOURS` | `50000` / `168` |
 | `PI_POD_SANDBOX_USAGE_MAX_ROWS` | `1000` (hard cap on `GET /v1/usage` snapshot pages; larger `limit` is clamped) |
 | `PI_POD_SANDBOX_CLAMP_OVERSIZED_SHAPES` | `0` (off; oversized shapes are `400 unsupported_shape`) |
+| `PI_POD_SANDBOX_ARCHIVE_DEDUP` | `0` (off; `1` shares large files between one owner's archives, see [`docs/archive-sharing.md`](docs/archive-sharing.md)) |
 | `PI_POD_SANDBOX_TENANT_MEMORY_GB` | `0` (uncapped) static; `5.5` boat (explicit `0` in boat mode refuses to start) |
 | `PI_POD_SANDBOX_TENANT_CPU` | unset (uncapped static; boat derives `max(0.5, host CPUs − reserve)`; explicit `0` removes the cap) |
 | `PI_POD_SANDBOX_TENANT_CPU_FALLBACK_CORES` | unset (derived bounded fallback) |

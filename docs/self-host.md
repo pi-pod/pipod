@@ -291,6 +291,10 @@ The sandbox's state volume needs nothing: an older sandbox ignores the layer vol
 re-extracts its layers into directories from the same compressed images, and a newer one
 drops those again. Either direction costs one slow start and no workspace data.
 
+The one exception is `PI_POD_SANDBOX_ARCHIVE_DEDUP`: a sandbox from before that setting
+cannot restore the archives written while it was on. They are not harmed, and restore again
+once you are back on a release that has it.
+
 ## Running it
 
 Docker restarts every service after a crash, and after a reboot once Docker itself starts at
@@ -334,6 +338,15 @@ An archived pod keeps one archive: the copy from its latest archiving. Earlier c
 the same pod are deleted once the newer one is verified, and the copies left by releases
 before this behavior are cleared within a day of upgrading. Archives are not a version
 history; take your own backups of the archive store if you need one.
+
+Archived pods are often mostly the same large files: language runtimes, native modules,
+packed git history. With `PI_POD_SANDBOX_ARCHIVE_DEDUP=1` in `.env`, one user's archived pods
+store each such file once, and the archives already on disk are converted in the background
+(a pod being converted waits a little longer to start). Each converted archive is read back
+and compared with the original before the original is deleted. One thing to decide first: a
+release from before this setting cannot restore an archive written with it, so turn it on
+when you no longer mean to roll back that far. Turning it off later keeps every archive
+restorable. `sandbox/docs/archive-sharing.md` describes the storage layout.
 
 ### Restore
 
