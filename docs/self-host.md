@@ -467,7 +467,10 @@ it is what it uses:
   contention every user's pods together get an equal share.
 - **Disk.** A workspace is a sparse filesystem as large as the pod's disk ceiling. It
   occupies the blocks its files do (about 5 MB when empty, whatever the ceiling), and
-  deleted files give their blocks back when the pod stops and hourly while it runs.
+  deleted files give their blocks back when the pod stops and hourly while it runs. The
+  service also compacts stopped legacy images one at a time in the background. It only
+  releases zero-filled blocks from a detached filesystem that passes a read-only check;
+  existing quotas and files are unchanged.
 
 Because ceilings cost nothing until they are used, the defaults are generous and the largest
 pod anyone may launch is yours to set in `.env`:

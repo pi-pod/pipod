@@ -80,9 +80,10 @@ verification returns an I/O error to whoever reads it, never different bytes. Th
 scrub still reads every layer, treats that I/O error as a mismatch, and drops the receipt
 so the next pull or boot rebuilds the layer from its blob.
 
-Unchanged: compressed blobs stay on the state volume beside the image and are hashed in
-full at every boot, and every stored ref still passes the gate. The image is a cache;
-deleting `layers.ext4` while the service is stopped rebuilds every layer from the blobs.
+Every stored ref still passes the gate. The image is a cache; deleting `layers.ext4`
+while the service is stopped rebuilds every layer from the blobs. Compressed sources
+never move into the extracted-layer image: otherwise deleting that cache could delete
+its independent recovery source too.
 
 The volume is used only when this host can provide it (loop devices, fs-verity, an
 `mkfs.ext4` that knows the feature). Otherwise, and while sandboxes adopted across a
@@ -102,7 +103,29 @@ Measured on kernel 6.8 with 13 layers (33,000 files, 1.6 GiB extracted, 466 MiB 
 | State directory copied file by file, then started | 25.4 s (receipts fresh) | 2.3 s (receipts 7 h old) |
 | Restart, receipts fresh | 1.0 s | 1.3 s |
 
-What remains in every sealed case is hashing the compressed blobs.
+These measurements include full hashing of the compressed blobs.
+
+## Compressed layer blobs
+
+On a filesystem that supports fs-verity, the verifier seals the compressed layer blob,
+then verifies its OCI digest through that seal. It stores a private receipt alongside the
+blob binding the OCI digest (the cache filename) to the kernel's measured verity digest.
+On subsequent boots a matching measurement avoids reading the compressed data. A replacement
+file, even one with a different valid seal, cannot use the old receipt. Configuration blobs
+are small and still checked by reading. Normal downloads are stream-verified; their first
+cached verification can produce a receipt. A damaged sealed source fails when read; if layer
+recovery cannot decompress it, the store rechecks the compressed bytes and refetches from
+the registry if corrupt. Required inputs that cannot be recovered still fail closed.
+
+The blob path stays `<state>/images/blobs`. If that path is not on verity-enabled ext4,
+f2fs or btrfs, or the kernel or helper does not support sealing, the full OCI read remains
+mandatory. A self-host operator can provision a suitable filesystem at the same path while
+the service is stopped, copying the original blob store into it and keeping the original as
+rollback until verification succeeds. The mount must be present on every start, including
+a rollback; older runtimes can read the same sealed files and rehash them without the receipts.
+Do not enable filesystem features on a live shared state volume to pursue this optimization.
+On snapshot-based hosts, verify that restore retains fs-verity before claiming the fast path;
+if a snapshot restores ordinary files instead, the runtime re-verifies their contents.
 
 ## Verification and deployment
 

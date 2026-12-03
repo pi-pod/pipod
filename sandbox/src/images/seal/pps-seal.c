@@ -3,6 +3,8 @@
  *
  *   pps-seal seal <root>    enable fs-verity on every regular file under <root>
  *   pps-seal check <root>   succeed only if every regular file under <root> has it
+ *   pps-seal seal-file <file>  enable fs-verity, then print its measured SHA-256
+ *   pps-seal measure <file>    print the measured SHA-256, without reading file data
  *
  * A sealed file can no longer be written, and the kernel checks every block read from it
  * against a hash tree built when it was sealed, so its contents either stay what they were
@@ -44,6 +46,12 @@ struct verity_enable_arg {
   uint64_t reserved2[11];
 };
 #define VERITY_ENABLE _IOW('f', 133, struct verity_enable_arg)
+struct verity_digest {
+  uint16_t algorithm;
+  uint16_t size;
+  uint8_t bytes[];
+};
+#define VERITY_MEASURE _IOWR('f', 134, struct verity_digest)
 #define VERITY_SHA256 1
 #ifndef STATX_ATTR_VERITY
 #define STATX_ATTR_VERITY 0x00100000
@@ -59,9 +67,7 @@ static int fail(const char *what, const char *path) {
   return FAILED;
 }
 
-static int seal(int dirfd, const char *name, const char *path) {
-  int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return fail("open", path);
+static int enable(int fd, const char *path) {
   struct verity_enable_arg arg;
   memset(&arg, 0, sizeof arg);
   arg.version = 1;
@@ -73,6 +79,41 @@ static int seal(int dirfd, const char *name, const char *path) {
     /* No fs-verity in this kernel or filesystem, or a page size it cannot hash at. */
     int unsupported = errno == ENOTTY || errno == EOPNOTSUPP || errno == EINVAL;
     status = unsupported ? CANNOT_SEAL : fail("seal", path);
+  }
+  return status;
+}
+
+static int seal(int dirfd, const char *name, const char *path) {
+  int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return fail("open", path);
+  int status = enable(fd, path);
+  close(fd);
+  return status;
+}
+
+static int measure(int fd, const char *path) {
+  struct { uint16_t algorithm, size; uint8_t bytes[64]; } digest = { .size = 64 };
+  if (ioctl(fd, VERITY_MEASURE, &digest) < 0) {
+    if (errno == ENODATA) return UNSEALED_FILE;
+    if (errno == ENOTTY || errno == EOPNOTSUPP) return CANNOT_SEAL;
+    return fail("measure", path);
+  }
+  if (digest.algorithm != VERITY_SHA256 || digest.size != 32) return CANNOT_SEAL;
+  for (int i = 0; i < digest.size; i++) printf("%02x", digest.bytes[i]);
+  puts("");
+  return DONE;
+}
+
+static int file_measure(const char *path, int seal_first) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return fail("open", path);
+  struct stat info;
+  int status;
+  if (fstat(fd, &info) < 0) status = fail("stat", path);
+  else if (!S_ISREG(info.st_mode)) status = UNSEALED_FILE;
+  else {
+    status = seal_first ? enable(fd, path) : DONE;
+    if (status == DONE) status = measure(fd, path);
   }
   close(fd);
   return status;
@@ -117,10 +158,13 @@ static int walk(int dirfd, const char *path) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3 || (strcmp(argv[1], "seal") && strcmp(argv[1], "check"))) {
-    fprintf(stderr, "usage: pps-seal seal|check <root>\n");
+  if (argc != 3) {
+    fprintf(stderr, "usage: pps-seal seal|check|seal-file|measure <path>\n");
     return FAILED;
   }
+  if (!strcmp(argv[1], "measure")) return file_measure(argv[2], 0);
+  if (!strcmp(argv[1], "seal-file")) return file_measure(argv[2], 1);
+  if (strcmp(argv[1], "seal") && strcmp(argv[1], "check")) return FAILED;
   sealing = !strcmp(argv[1], "seal");
   int fd = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct stat info;

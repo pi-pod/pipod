@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { lstat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { run } from "../runtime/exec.js";
 
 /**
  * Sealing an extracted layer hands its file contents to the kernel to guard.
@@ -28,6 +29,20 @@ export function sealTree(root: string): Promise<boolean> {
 /** Whether every regular file under `root` is sealed, asked of the kernel; reads no contents. */
 export function isSealed(root: string): Promise<boolean> {
   return helper("check", root);
+}
+
+/** The kernel's measured verity digest, not the OCI content digest. No data reads when measuring. */
+export async function fileSeal(file: string, mode: "seal-file" | "measure"): Promise<string | null> {
+  const program = binary();
+  if (program === null) return null;
+  try {
+    const result = await run(program, [mode, file]);
+    const digest = result.stdout.trim();
+    return result.code === 0 && /^[0-9a-f]{64}$/.test(digest) ? digest : null;
+  } catch {
+    // Missing support or evidence cannot make a file trusted; the caller reads the full blob.
+    return null;
+  }
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
