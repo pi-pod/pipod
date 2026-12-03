@@ -1,6 +1,8 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, type Dirent } from "node:fs";
 import { copyFile, mkdir, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import * as http from "node:http";
+import * as https from "node:https";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -329,13 +331,13 @@ export function parseListObjects(xml: string): {
   };
 }
 
-async function signedFetch(
+/** The headers that authorize one request, including any the caller adds. */
+function signedHeaders(
   config: S3Config,
   method: "PUT" | "GET" | "HEAD" | "DELETE",
   url: URL,
   additionalHeaders: Record<string, string> = {},
-  body?: ReadableStream,
-): Promise<Response> {
+): Record<string, string> {
   const payloadHash = method === "PUT" ? "UNSIGNED-PAYLOAD" : EMPTY_SHA256;
   const date = amzTimestamp(new Date());
   const headers: Record<string, string> = {
@@ -355,7 +357,17 @@ async function signedFetch(
     amzDate: date,
   });
   headers.authorization = signed.authorization;
+  return headers;
+}
 
+async function signedFetch(
+  config: S3Config,
+  method: "PUT" | "GET" | "HEAD" | "DELETE",
+  url: URL,
+  additionalHeaders: Record<string, string> = {},
+  body?: ReadableStream,
+): Promise<Response> {
+  const headers = signedHeaders(config, method, url, additionalHeaders);
   const init: RequestInit & { duplex?: "half" } = { method, headers };
   if (body !== undefined) {
     init.body = body;
@@ -372,6 +384,34 @@ async function s3Request(
   body?: ReadableStream,
 ): Promise<Response> {
   return signedFetch(config, method, objectUrl(config, key), additionalHeaders, body);
+}
+
+/**
+ * Write an object's bytes to `file`, which must not exist.
+ *
+ * This is the one request whose response is large and consumed slower than it arrives, and
+ * it does not go through `fetch`: when a server closes the connection while the body is
+ * paused behind the file write, fetch's HTTP client fails an internal assertion and takes
+ * the whole process, and so every running sandbox, down with it. Servers that answer
+ * `Connection: close` do exactly that. Node's own client reports the same event as an
+ * ordinary end of stream or an error on this request.
+ */
+async function download(config: S3Config, key: string, file: string): Promise<void> {
+  const url = objectUrl(config, key);
+  const send = url.protocol === "http:" ? http.request : https.request;
+  const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    send(url, { method: "GET", headers: signedHeaders(config, "GET", url) }, resolve).on("error", reject).end();
+  });
+  if (response.statusCode !== 200) {
+    response.resume();
+    throw new Error(`S3 GET failed with HTTP ${response.statusCode ?? 0} ${response.statusMessage ?? ""}`.trim());
+  }
+  await pipeline(response, createWriteStream(file, { flags: "wx", mode: 0o600 }));
+  // A connection cut short ends the stream early without an error of its own.
+  const expected = response.headers["content-length"];
+  if (!response.complete || (expected !== undefined && (await stat(file)).size !== Number(expected))) {
+    throw new Error("S3 GET ended before the whole object arrived");
+  }
 }
 
 function responseError(operation: string, response: Response): Error {
@@ -395,13 +435,10 @@ function createS3Store(config: S3Config): ObjectStore {
       return { key, size: sourceStat.size, ...(echoed ? { sha256: base64ToHex(echoed) } : {}) };
     },
     async get(key, destPath) {
-      const response = await s3Request(config, "GET", key);
-      if (!response.ok) throw responseError("GET", response);
-      if (response.body === null) throw new Error("S3 GET returned no response body");
       await mkdir(path.dirname(destPath), { recursive: true });
       const temporary = temporaryPath(destPath);
       try {
-        await pipeline(Readable.fromWeb(response.body), createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
+        await download(config, key, temporary);
         await rename(temporary, destPath);
       } catch (error) {
         await rm(temporary, { force: true });
