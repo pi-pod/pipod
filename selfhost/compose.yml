@@ -248,6 +248,9 @@ services:
       # volume, compressed in memory first. `auto` sizes it from this host and leaves a host
       # that already has swap alone; 0 never touches host swap.
       PI_POD_SANDBOX_SWAP_GB: ${PI_POD_SANDBOX_SWAP_GB:-auto}
+      # Store the large files archived pods have in common once per user. Off until you no
+      # longer mean to roll back to a release before it: see "Back up and restore" in the guide.
+      PI_POD_SANDBOX_ARCHIVE_DEDUP: ${PI_POD_SANDBOX_ARCHIVE_DEDUP:-0}
       # Kernel-enforced ceiling on each sandbox, from the same .env values as the server's.
       PI_POD_SANDBOX_MAX_CPU: ${POD_MAX_CPU:-64}
       PI_POD_SANDBOX_MAX_MEMORY_GB: ${POD_MAX_MEMORY_GB:-24}

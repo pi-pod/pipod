@@ -27,7 +27,8 @@ import { Store, type SandboxRow, type Tier } from "../db/index.js";
 import type { ImageStore } from "../images/types.js";
 import { isImageBuild } from "../images/derive.js";
 import type { ListedObject, ObjectStore } from "../archive/types.js";
-import { packDir, unpackDir } from "../archive/pack.js";
+import { packDir, tarStreamIn, tarStreamOf, unpackDir, untarInto } from "../archive/pack.js";
+import { CHUNKED_ARCHIVE_KEY, ChunkedArchives } from "../archive/chunked.js";
 import { CgroupTree, type Cgroup, type ExtendedCgroupStats, type TenantCgroup } from "../runtime/cgroup.js";
 import { INIT_PATH, Runtime, findInitBinary } from "../runtime/crun.js";
 import { SandboxDisks } from "../runtime/disk.js";
@@ -265,7 +266,11 @@ export class Manager {
   private readonly trimmedAt = new Map<string, number>();
   private trimming = false;
   /** Sandbox ids still to examine in the current superseded-archive cycle, and when it began. */
-  private archiveRetirement: { pending: string[]; startedAt: number; running: boolean } = { pending: [], startedAt: 0, running: false };
+  private archiveRetirement: { pending: string[]; startedAt: number } = { pending: [], startedAt: 0 };
+  private readonly archives: ChunkedArchives;
+  private archiveUpkeep = { running: false, chunksCollectedAt: 0 };
+  /** Archives whose conversion failed in this process; left as they are until a restart. */
+  private readonly unconvertible = new Set<string>();
   /** Frozen sandboxes waiting for their memory to be paged out; see {@link pageOut}. */
   private pagingOut: Promise<void> = Promise.resolve();
   /** Set while the state volume is too full to let thin-provisioned sandboxes keep writing. */
@@ -286,6 +291,7 @@ export class Manager {
     this.singleton = new SingletonSlot(store.database, cfg.profile === "small-v1");
     this.observations = extras.observations ?? null;
     this.disks = new SandboxDisks(cfg.paths.sandboxes, cfg.reserveDiskBytes, cfg.admission.diskMode === "sparse");
+    this.archives = new ChunkedArchives(objects, cfg.paths.spool, cfg.hostId);
     this.bootId = extras.bootId ?? randomUUID();
     this.serviceVersion = extras.serviceVersion ?? "0.1.0";
     this.admission =
@@ -859,7 +865,107 @@ export class Manager {
       this.log.warn({ err }, "housekeeping failed");
     }
     void this.reclaimWorkspaceSpace();
-    void this.retireSupersededArchivesInTurn();
+    void this.keepArchiveStore();
+  }
+
+  /** Whether this host reads and writes the archive store itself, rather than through a broker. */
+  private get ownsArchiveStore(): boolean {
+    return this.objects.kind === "local" || this.objects.kind === "s3";
+  }
+
+  /**
+   * Who a sandbox's archive may share stored content with: its owner's other sandboxes, or
+   * no one. The last entry is the scope new archives are packed under. An archive packed
+   * before the sandbox had an owner stays readable under the sandbox's own scope.
+   */
+  private archiveScopes(row: SandboxRow): string[] {
+    return [`sandbox:${row.id}`, ...(row.ownerKey ? [`owner:${row.ownerKey}`] : [])];
+  }
+
+  /**
+   * Background care of the archive store, one step at a time so it never competes with an
+   * archive someone is waiting for: delete objects sandboxes have outlived, delete chunks no
+   * archive lists, and move one single-object archive to shared chunks.
+   */
+  private async keepArchiveStore(now = Date.now()): Promise<void> {
+    const upkeep = this.archiveUpkeep;
+    if (upkeep.running || !this.ownsArchiveStore) return;
+    upkeep.running = true;
+    try {
+      await this.retireSupersededArchivesInTurn(now);
+      if (now - upkeep.chunksCollectedAt >= ARCHIVE_RETIREMENT_CYCLE_MS) {
+        const freed = await this.archives.collectGarbage(now);
+        // Not now (an archive is being packed, or an index would not read): ask again in an hour.
+        upkeep.chunksCollectedAt = freed ? now : now - ARCHIVE_RETIREMENT_CYCLE_MS + 60 * 60_000;
+        if (!freed) this.log.warn("unused archive chunks were not collected this time");
+        else if (freed.chunks > 0) this.log.info(freed, "deleted archive chunks no archive lists");
+      }
+      // A pass is a minute apart; spend up to half of it converting.
+      for (const until = Date.now() + 30_000; this.cfg.archiveDedup && Date.now() < until; ) {
+        if (!(await this.convertOneArchive())) break;
+      }
+    } catch (err) {
+      this.log.warn({ err }, "archive store housekeeping failed");
+    } finally {
+      upkeep.running = false;
+    }
+  }
+
+  /**
+   * Repack one archived sandbox's single-object archive as shared chunks, so the archives
+   * written before sharing was turned on stop holding their own copy of every large file.
+   *
+   * The object is not extracted: its tar stream is re-cut and stored, read back and compared,
+   * and only then does the row move to the new index and the old object go. Until that last
+   * step a failure leaves the sandbox exactly as it was. Shared and held rows are skipped,
+   * like everywhere else a host might otherwise touch an object another host relies on.
+   */
+  private async convertOneArchive(): Promise<boolean> {
+    if (this.archiving.size > 0) return false;
+    const candidate = this.store.all().find((row) =>
+      row.tier === "archived" && row.archiveKey !== null && !CHUNKED_ARCHIVE_KEY.test(row.archiveKey) &&
+      !row.archiveShared && !row.hold && !this.transitioning.has(row.id) && !this.unconvertible.has(row.archiveKey));
+    if (!candidate) return false;
+    const id = candidate.id;
+    this.archiving.add(id);
+    try {
+      return await this.serialize(id, async () => {
+        const row = this.store.get(id);
+        if (row?.tier !== "archived" || row.archiveKey !== candidate.archiveKey || row.archiveShared || row.hold) return false;
+        const old = { key: row.archiveKey!, sha256: row.archiveSha256!, size: row.archiveSize ?? 0 };
+        // The old object is copied to the spool and its chunks are written before it goes.
+        const free = fs.statfsSync(this.cfg.paths.spool);
+        if (free.bavail * free.bsize < this.cfg.reserveDiskBytes + 2 * old.size) return false;
+        this.unconvertible.add(old.key);
+        const download = path.join(this.cfg.paths.spool, `convert-${id}-${Date.now()}.tar.zst`);
+        try {
+          await this.objects.get(old.key, download);
+          if ((await sha256File(download)) !== old.sha256) throw new Error("stored archive does not match its checksum");
+          const index = await this.archives.pack(tarStreamIn(download), id, this.archiveScopes(row).at(-1)!);
+          await this.verifyArchived(id, index.key, index);
+          const committed = this.store.transaction(() => {
+            if (!this.store.setTierIfRevision(id, row.revision, "archived")) return false;
+            this.store.setArchive(id, { key: index.key, sha256: index.sha256, size: index.size });
+            return true;
+          });
+          if (!committed) {
+            await this.objects.delete(index.key).catch(() => undefined);
+            return true;
+          }
+          this.unconvertible.delete(old.key);
+          this.log.info({ sandbox: id, from: old.size, to: index.size }, "moved archive to shared chunks");
+          await this.retireSupersededArchives(this.store.get(id)!);
+          return true;
+        } finally {
+          fs.rmSync(download, { force: true });
+        }
+      });
+    } catch (err) {
+      this.log.warn({ err, sandbox: id }, "archive could not be moved to shared chunks; it stays as it is");
+      return true;
+    } finally {
+      this.archiving.delete(id);
+    }
   }
 
   /**
@@ -879,8 +985,7 @@ export class Manager {
    * Call only while holding the sandbox's lifecycle slot, so no archive is in flight.
    */
   private async retireSupersededArchives(row: SandboxRow): Promise<number> {
-    if (this.objects.kind !== "local" && this.objects.kind !== "s3") return 0;
-    if (!row.archiveKey || row.archiveShared || row.hold) return 0;
+    if (!this.ownsArchiveStore || !row.archiveKey || row.archiveShared || row.hold) return 0;
     const objects = (await this.objects.list(`${row.id}/`)).filter((object) => ARCHIVE_KEY.test(object.key));
     const current = objects.find((object) => object.key === row.archiveKey);
     if (!current) return 0;
@@ -902,7 +1007,7 @@ export class Manager {
    */
   private async deleteOwnArchives(row: SandboxRow): Promise<void> {
     const keys = new Set([row.archiveKey!]);
-    if (this.objects.kind === "local" || this.objects.kind === "s3") {
+    if (this.ownsArchiveStore) {
       for (const object of await this.objects.list(`${row.id}/`)) {
         if (ARCHIVE_KEY.test(object.key)) keys.add(object.key);
       }
@@ -915,27 +1020,19 @@ export class Manager {
    * release before this one, and any whose deletion failed. A few sandboxes per pass, all
    * of them once a day.
    */
-  private async retireSupersededArchivesInTurn(now = Date.now()): Promise<void> {
+  private async retireSupersededArchivesInTurn(now: number): Promise<void> {
     const turn = this.archiveRetirement;
-    if (turn.running || (this.objects.kind !== "local" && this.objects.kind !== "s3")) return;
-    turn.running = true;
-    try {
-      if (turn.pending.length === 0) {
-        if (now - turn.startedAt < ARCHIVE_RETIREMENT_CYCLE_MS) return;
-        turn.startedAt = now;
-        turn.pending = this.store.all().filter((row) => row.archiveKey !== null).map((row) => row.id);
-      }
-      for (const id of turn.pending.splice(0, ARCHIVE_RETIREMENT_BATCH)) {
-        if (this.transitioning.has(id)) continue;
-        await this.serialize(id, async () => {
-          const row = this.store.get(id);
-          if (row && !this.transitioning.has(id)) await this.retireSupersededArchives(row);
-        });
-      }
-    } catch (err) {
-      this.log.warn({ err }, "archive housekeeping could not delete superseded objects");
-    } finally {
-      turn.running = false;
+    if (turn.pending.length === 0) {
+      if (now - turn.startedAt < ARCHIVE_RETIREMENT_CYCLE_MS) return;
+      turn.startedAt = now;
+      turn.pending = this.store.all().filter((row) => row.archiveKey !== null).map((row) => row.id);
+    }
+    for (const id of turn.pending.splice(0, ARCHIVE_RETIREMENT_BATCH)) {
+      if (this.transitioning.has(id)) continue;
+      await this.serialize(id, async () => {
+        const row = this.store.get(id);
+        if (row && !this.transitioning.has(id)) await this.retireSupersededArchives(row);
+      });
     }
   }
 
@@ -2277,9 +2374,18 @@ export class Manager {
       let packed: { sha256: string; size: number } | undefined;
       let verification: { method: "backend" | "readback"; downloadedBytes: number } = { method: "backend", downloadedBytes: 0 };
       try {
-        packed = await packDir(this.upperDir(id), spool);
-        const key = `${id}/upper-${packed.sha256}.tar.zst`;
-        await this.objects.put(key, spool, { sha256: packed.sha256 });
+        let key: string;
+        if (this.cfg.archiveDedup && this.ownsArchiveStore) {
+          // Large files go to chunks shared with the owner's other archives; the object the
+          // row will point at is the index of them.
+          const index = await this.archives.pack(tarStreamOf(this.upperDir(id)), id, this.archiveScopes(row).at(-1)!);
+          packed = index;
+          key = index.key;
+        } else {
+          packed = await packDir(this.upperDir(id), spool);
+          key = `${id}/upper-${packed.sha256}.tar.zst`;
+          await this.objects.put(key, spool, { sha256: packed.sha256 });
+        }
         // Durable before destructive (§3.3): the object's content checksum must match what
         // was packed before the only local copy is deleted.
         verification = await this.verifyArchived(id, key, packed);
@@ -2399,7 +2505,11 @@ export class Manager {
       );
       fs.rmSync(this.upperDir(row.id), { recursive: true, force: true });
       fs.mkdirSync(this.upperDir(row.id), { recursive: true });
-      await unpackDir(download, this.upperDir(row.id));
+      if (CHUNKED_ARCHIVE_KEY.test(archive.key)) {
+        await untarInto(this.upperDir(row.id), (write) => this.archives.unpack(download, this.archiveScopes(row), write));
+      } else {
+        await unpackDir(download, this.upperDir(row.id));
+      }
       if (archive.key !== row.archiveKey) this.store.setArchive(row.id, archive);
       // The previous idle-stop timestamp is why we archived, not why we are stopped
       // now. Leaving it in place makes the reaper treat a restore as still long-stopped
