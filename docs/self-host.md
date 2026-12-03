@@ -330,6 +330,11 @@ Sandbox workspaces are not in Postgres. They live on the `sandbox_state` volume,
 and only *archived* ones reach object storage — with the default local archive
 driver, nothing survives losing that host.
 
+An archived pod keeps one archive: the copy from its latest archiving. Earlier copies of
+the same pod are deleted once the newer one is verified, and the copies left by releases
+before this behavior are cleared within a day of upgrading. Archives are not a version
+history; take your own backups of the archive store if you need one.
+
 ### Restore
 
 Stop everything that writes, then load the dump over the running database. It
