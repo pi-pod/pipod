@@ -852,27 +852,43 @@ export class Manager {
     } catch (err) {
       this.log.warn({ err }, "housekeeping failed");
     }
-    void this.trimLongestUntrimmed();
+    void this.reclaimWorkspaceSpace();
   }
 
   /**
    * A stop trims the workspace it unmounts, but a sandbox that runs for days would otherwise
-   * hold every block it ever freed. One sandbox per pass, the one trimmed longest ago, keeps
-   * this background work and never a burst.
+   * hold every block it ever freed. Limit housekeeping to one disk at a time. Prefer a due
+   * trim; otherwise compact one stopped legacy image without adding a scan to normal starts.
    */
-  private async trimLongestUntrimmed(now = Date.now()): Promise<void> {
+  private async reclaimWorkspaceSpace(now = Date.now()): Promise<void> {
     if (this.trimming) return;
-    const due = this.store.all()
-      .filter((row) => (row.tier === "hot" || row.tier === "warm") && !this.transitioning.has(row.id))
-      .map((row) => ({ id: row.id, at: this.trimmedAt.get(row.id) ?? 0 }))
-      .filter((entry) => now - entry.at >= TRIM_INTERVAL_MS)
-      .sort((a, b) => a.at - b.at)[0];
-    if (!due) return;
     this.trimming = true;
     try {
-      this.trimmedAt.set(due.id, now);
-      const returned = await this.disks.trim(due.id);
-      if (returned > 0) this.log.debug({ sandbox: due.id, bytes: returned }, "returned freed workspace blocks to the host");
+      const rows = this.store.all();
+      const due = rows
+        .filter((row) => (row.tier === "hot" || row.tier === "warm") && !this.transitioning.has(row.id))
+        .map((row) => ({ id: row.id, at: this.trimmedAt.get(row.id) ?? 0 }))
+        .filter((entry) => now - entry.at >= TRIM_INTERVAL_MS)
+        .sort((a, b) => a.at - b.at)[0];
+      if (due) {
+        this.trimmedAt.set(due.id, now);
+        const returned = await this.disks.trim(due.id);
+        if (returned > 0) this.log.debug({ sandbox: due.id, bytes: returned }, "returned freed workspace blocks to the host");
+        return;
+      }
+      // small-v1 already has its own mandatory pre-admission reclaim and ownership rules.
+      if (this.singleton.enabled) return;
+      const legacy = rows.find((row) => row.tier === "stopped" && !this.transitioning.has(row.id) &&
+        !this.ownershipUncertain(row) && this.disks.needsLegacyReclaim(row.id));
+      if (!legacy) return;
+      await this.serialize(legacy.id, async () => {
+        const row = this.store.get(legacy.id);
+        if (row?.tier !== "stopped" || this.ownershipUncertain(row)) return;
+        const bytes = await this.disks.reclaimLegacy(row.id);
+        if (bytes > 0) this.log.info({ sandbox: row.id, bytes }, "compacted stopped legacy workspace image");
+      });
+    } catch (err) {
+      this.log.warn({ err }, "workspace housekeeping could not reclaim space");
     } finally {
       this.trimming = false;
     }

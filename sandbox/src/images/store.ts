@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { assertLayerNotMounted, fileDigest, layerTreeDigest, layerTreeFingerprint, verifyDiffDigest } from "./integrity.js";
+import { assertLayerNotMounted, layerTreeDigest, layerTreeFingerprint, verifyDiffDigest } from "./integrity.js";
+import { BLOB_RECEIPT_SUFFIX, matchesBlobReceipt, saveBlobReceipt, verifyBlob } from "./blob-verification.js";
 import { LayerVerificationCache } from "./verification-cache.js";
 import { isSealed, sealTree } from "./seal.js";
 import { open, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -236,8 +237,8 @@ export class OciImageStore implements ImageStore {
   /**
    * Finish before runtime reconciliation or listening. Keep the complete stored-ref/config
    * gate; share verification of identical blobs/lowers within this offline pass only.
-   * Across boots, #ensureLayer can reuse a receipt for an unchanged tree, but compressed blobs
-   * are still cryptographically checked here. Missing or corrupt inputs still fail closed.
+   * An unchanged sealed layer and a compressed blob with a matching kernel measurement can
+   * reuse independently verified receipts. Other inputs are checked by reading their contents.
    */
   async validateAndRepair(required: Array<{ image: string; imageDigest: string; layers: string[] }> = []): Promise<void> {
     this.#verifiedLayers.clear();
@@ -290,7 +291,8 @@ export class OciImageStore implements ImageStore {
           }
           const key = JSON.stringify([diffDigest, descriptor.digest, descriptor.mediaType]);
           if (!checkedLowers.has(key)) {
-            await this.#ensureLayer(blob, descriptor, diffDigest, this.#log);
+            const recheck = () => this.#ensureBlob(registry, reference, descriptor, this.#log, true);
+            await this.#ensureLayer(blob, descriptor, diffDigest, this.#log, recheck);
             checkedLowers.add(key);
           }
         }
@@ -344,7 +346,7 @@ export class OciImageStore implements ImageStore {
 
     emit(`pulling manifest ${normalized.ref}`);
     const fetched = await registry.fetchManifest(normalized);
-    const configPath = await this.#ensureBlob(registry, normalized, fetched.manifest.config, emit);
+    const configPath = await this.#ensureBlob(registry, normalized, fetched.manifest.config, emit, true);
     const configDocument = JSON.parse(await readFile(configPath, "utf8")) as ImageConfigDocument;
     const diffIds = stringArray(configDocument.rootfs?.diff_ids);
     if (diffIds.length !== fetched.manifest.layers.length || diffIds.some((digest) => !DIGEST_PATTERN.test(digest))) {
@@ -362,7 +364,8 @@ export class OciImageStore implements ImageStore {
       const descriptor = fetched.manifest.layers[index]!;
       const diffDigest = diffIds[index]!;
       const blob = await this.#ensureBlob(registry, normalized, descriptor, emit);
-      extractable -= await this.#ensureLayer(blob, descriptor, diffDigest, emit, extractable);
+      const recheck = () => this.#ensureBlob(registry, normalized, descriptor, emit, true);
+      extractable -= await this.#ensureLayer(blob, descriptor, diffDigest, emit, recheck, extractable);
       if ((await readdir(this.layerDir(diffDigest))).length === 0) emptyDiffs.add(diffDigest);
     }
     // BuildKit legitimately repeats its empty diff layer. Giving OverlayFS the same directory
@@ -429,10 +432,13 @@ export class OciImageStore implements ImageStore {
     reference: NormalizedReference,
     descriptor: OciDescriptor,
     emit: (message: string) => void,
+    readBytes = false,
   ): Promise<string> {
-    const existing = this.#blobTasks.get(descriptor.digest);
-    if (existing) return existing;
-    const task = this.#downloadBlob(registry, reference, descriptor.digest, emit, descriptor.size);
+    for (let pending = this.#blobTasks.get(descriptor.digest); pending; pending = this.#blobTasks.get(descriptor.digest)) {
+      if (!readBytes) return pending;
+      await pending; // an in-flight check may have accepted a receipt, not read the bytes
+    }
+    const task = this.#downloadBlob(registry, reference, descriptor.digest, emit, descriptor.size, readBytes);
     this.#blobTasks.set(descriptor.digest, task);
     try {
       return await task;
@@ -447,6 +453,7 @@ export class OciImageStore implements ImageStore {
     digest: string,
     emit: (message: string) => void,
     declaredSize?: number,
+    readBytes = true,
   ): Promise<string> {
     const { algorithm, hex } = parseDigest(digest);
     // A blob may not outgrow what its descriptor declared, nor the image limit.
@@ -454,11 +461,18 @@ export class OciImageStore implements ImageStore {
     const destination = path.join(this.#blobsDir, algorithm, hex);
     if (await isFile(destination)) {
       if ((await stat(destination)).size > maxBytes) throw new Error(`blob ${digest} is larger than its ${maxBytes}-byte limit`);
-      if (await fileDigest(destination, algorithm) === hex) {
+      if (!readBytes && await matchesBlobReceipt(destination)) {
+        emit(`using sealed cached blob ${digest}`);
+        return destination;
+      }
+      const { valid, seal } = await verifyBlob(destination, algorithm, hex, !readBytes);
+      if (valid) {
+        await saveBlobReceipt(destination, seal);
         emit(`using verified cached blob ${digest}`);
         return destination;
       }
       emit(`discarding corrupt cached blob ${digest}`);
+      await rm(destination + BLOB_RECEIPT_SUFFIX, { force: true });
       await rm(destination, { force: true });
     }
 
@@ -495,6 +509,8 @@ export class OciImageStore implements ImageStore {
       await rm(temporary, { force: true });
       throw error;
     }
+    // A download already passed streaming verification. Certify the sealed on-disk bytes
+    // when next reused, after the writer is closed and the file is published.
     return destination;
   }
 
@@ -564,6 +580,7 @@ export class OciImageStore implements ImageStore {
     descriptor: OciDescriptor,
     digest: string,
     emit: (message: string) => void,
+    recheckBlob: () => Promise<string>,
     maxBytes = this.#maxImageBytes,
   ): Promise<number> {
     const target = this.layerDir(digest);
@@ -591,7 +608,17 @@ export class OciImageStore implements ImageStore {
       }
       // Invalidate before the slow path, so an interrupted repair cannot reuse old evidence.
       await this.#verificationCache.forget(digest);
-      const size = await verifyDiffDigest(blobPath, mediaType, digest, maxBytes);
+      let size: number;
+      try {
+        size = await verifyDiffDigest(blobPath, mediaType, digest, maxBytes);
+      } catch (first) {
+        // A seal can still measure correctly after media rot. If we cannot read this layer,
+        // revalidate its compressed source by reading it; the store can refetch a damaged blob.
+        if (!await matchesBlobReceipt(blobPath)) throw first;
+        blobPath = await recheckBlob();
+        try { size = await verifyDiffDigest(blobPath, mediaType, digest, maxBytes); }
+        catch { throw first; }
+      }
       // Reconstruct a trusted comparison tree from the digest-verified blob. Even an
       // intentionally empty OCI layer is valid only if its expected tree is also empty.
       const rebuilt = `${target}.tmp-verify-${randomUUID()}`;
@@ -683,7 +710,8 @@ export class OciImageStore implements ImageStore {
       const blobs = await readdir(directory, { withFileTypes: true });
       for (const blob of blobs) {
         if (!blob.isFile()) continue;
-        const digest = `${algorithm.name}:${blob.name}`.toLowerCase();
+        const hex = blob.name.endsWith(BLOB_RECEIPT_SUFFIX) ? blob.name.slice(0, -BLOB_RECEIPT_SUFFIX.length) : blob.name;
+        const digest = `${algorithm.name}:${hex}`.toLowerCase();
         if (!referenced.has(digest)) await rm(path.join(directory, blob.name), { force: true });
       }
       if ((await readdir(directory)).length === 0) await rm(directory, { recursive: true, force: true });

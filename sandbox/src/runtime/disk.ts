@@ -6,6 +6,9 @@ import { isMounted } from "./overlay.js";
 import { run, runOk } from "./exec.js";
 
 const GB = 1024 ** 3;
+// Skip already small images. At most one legacy image is scanned at a time, off the wake path.
+const LEGACY_RECLAIM_MIN_BYTES = 64 * 1024 ** 2;
+const LEGACY_RECLAIM_STEP_TIMEOUT_MS = 10_000;
 
 export interface SandboxDiskLayout {
   image: string;
@@ -29,6 +32,8 @@ interface ExistingDiskReservation {
  * allocates blocks as the sandbox writes them, while ext4 returns ENOSPC at diskGB.
  */
 export class SandboxDisks {
+  private readonly legacyAttempts = new Set<string>();
+
   constructor(
     private readonly sandboxesDir: string,
     private readonly reserveBytes: number,
@@ -55,14 +60,35 @@ export class SandboxDisks {
     return fs.existsSync(mountpoint) && isMounted(mountpoint);
   }
 
+  /** Skip newly formatted disks and those already compacted; report only worthwhile work. */
+  needsLegacyReclaim(id: string): boolean {
+    const { image } = this.layout(id);
+    if (this.legacyAttempts.has(id) || fs.existsSync(`${image}.thin-v1`)) return false;
+    const info = fs.lstatSync(image, { throwIfNoEntry: false });
+    return info?.isFile() === true && info.blocks * 512 >= LEGACY_RECLAIM_MIN_BYTES;
+  }
+
+  /** One bounded maintenance attempt per daemon, and no further scans after success. */
+  async reclaimLegacy(id: string): Promise<number> {
+    if (!this.needsLegacyReclaim(id)) return 0;
+    this.legacyAttempts.add(id);
+    const bytes = await this.reclaimOffline(id, LEGACY_RECLAIM_STEP_TIMEOUT_MS);
+    this.markThin(this.layout(id).image);
+    return bytes;
+  }
+
+  private markThin(image: string): void {
+    // This marker only saves scans; a disk-full or read-only host must not lose a workspace.
+    try { fs.writeFileSync(`${image}.thin-v1`, "", { flag: "wx", mode: 0o600 }); }
+    catch { /* a later daemon can try the optional work again */ }
+  }
+
   /**
-   * Reclaim zero-filled blocks in an offline ext4 backing image without
-   * changing its logical bytes. The caller holds this sandbox's lifecycle
-   * serialization slot and invokes this only for a stopped pod, before disk
-   * admission. Never attempt it on a mounted or loop-attached image: a failed
-   * preflight leaves the retained image untouched and the start held.
+   * Reclaim zero-filled blocks in a stopped, detached ext4 backing image without changing its
+   * logical bytes. The caller holds the sandbox's lifecycle slot. Refuse an attached image or
+   * one that fails the read-only filesystem check; never repair or truncate retained data.
    */
-  async reclaimOffline(id: string): Promise<number> {
+  async reclaimOffline(id: string, timeout?: number): Promise<number> {
     const { image } = this.layout(id);
     if (!fs.existsSync(image)) return 0;
     const info = fs.lstatSync(image);
@@ -70,10 +96,10 @@ export class SandboxDisks {
     if (this.mounted(id) || (await runOk("losetup", ["-j", image])).trim() !== "") {
       throw new Error(`workspace image is still attached: ${id}`);
     }
-    await runOk("e2fsck", ["-fn", image]);
+    await runOk("e2fsck", ["-fn", image], { timeout });
     const before = info.blocks * 512;
-    await runOk("fallocate", ["-d", image]);
-    await runOk("e2fsck", ["-fn", image]);
+    await runOk("fallocate", ["-d", image], { timeout });
+    await runOk("e2fsck", ["-fn", image], { timeout });
     return Math.max(0, before - fs.statSync(image).blocks * 512);
   }
 
@@ -97,6 +123,7 @@ export class SandboxDisks {
       }
       await runOk("mkfs.ext4", ["-q", "-F", "-m", "0", "-E", THIN_MKFS_OPTIONS, temporary]);
       fs.renameSync(temporary, image);
+      this.markThin(image);
     } finally {
       fs.rmSync(temporary, { force: true });
     }
@@ -166,6 +193,8 @@ export class SandboxDisks {
     const layout = this.layout(id);
     await this.unmount(id);
     fs.rmSync(layout.image, { force: true });
+    fs.rmSync(`${layout.image}.thin-v1`, { force: true });
+    this.legacyAttempts.delete(id);
     fs.rmSync(layout.mountpoint, { recursive: true, force: true });
   }
 
