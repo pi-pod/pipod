@@ -894,8 +894,11 @@ export class Manager {
     try {
       await this.retireSupersededArchivesInTurn(now);
       if (now - upkeep.chunksCollectedAt >= ARCHIVE_RETIREMENT_CYCLE_MS) {
-        const freed = await this.archives.collectGarbage(now);
-        // Not now (an archive is being packed, or an index would not read): ask again in an hour.
+        const pointedAt = this.store.all().flatMap((row) =>
+          row.archiveKey !== null && CHUNKED_ARCHIVE_KEY.test(row.archiveKey) ? [row.archiveKey] : []);
+        const freed = await this.archives.collectGarbage(pointedAt, now);
+        // Not now (an archive is being packed, an index a sandbox points at is not in the
+        // store's listing, or an index would not read): ask again in an hour.
         upkeep.chunksCollectedAt = freed ? now : now - ARCHIVE_RETIREMENT_CYCLE_MS + 60 * 60_000;
         if (!freed) this.log.warn("unused archive chunks were not collected this time");
         else if (freed.chunks > 0) this.log.info(freed, "deleted archive chunks no archive lists");

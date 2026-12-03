@@ -196,12 +196,15 @@ export class ChunkedArchives {
 
   /**
    * Delete this host's chunks that no index in the store lists, and return what was freed.
-   * Returns null without deleting anything when an archive is being packed, or when any
-   * index could not be read: the list of chunks in use must be complete to act on.
+   *
+   * A chunk is deleted on the strength of not being listed, so the listing has to be whole.
+   * `knownIndexes` are the index objects the caller is certain exist (the ones its sandboxes
+   * point at). Returns null without deleting anything when an archive is being packed, when
+   * the store's listing lacks any of those, or when any index could not be read.
    */
-  async collectGarbage(now = Date.now()): Promise<{ chunks: number; bytes: number } | null> {
+  async collectGarbage(knownIndexes: Iterable<string>, now = Date.now()): Promise<{ chunks: number; bytes: number } | null> {
     if (this.writers > 0 || this.collecting) return null;
-    const run = this.collect(now);
+    const run = this.collect(knownIndexes, now);
     this.collecting = run.catch(() => undefined);
     try {
       return await run;
@@ -210,9 +213,14 @@ export class ChunkedArchives {
     }
   }
 
-  private async collect(now: number): Promise<{ chunks: number; bytes: number } | null> {
+  private async collect(knownIndexes: Iterable<string>, now: number): Promise<{ chunks: number; bytes: number } | null> {
     const objects = await this.objects.list("");
     const indexes = new Set(objects.map((object) => object.key).filter((key) => CHUNKED_ARCHIVE_KEY.test(key)));
+    // An index the caller knows of that the listing does not show means the listing cannot
+    // be trusted to show the others either.
+    for (const key of knownIndexes) {
+      if (!indexes.has(key)) return null;
+    }
     for (const key of this.listed.keys()) {
       if (!indexes.has(key)) this.listed.delete(key);
     }
