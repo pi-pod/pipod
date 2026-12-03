@@ -63,6 +63,16 @@ On the wire a measured host reports `capabilities.memoryAdmission: "floor"`: lik
 host it guarantees each sandbox its floor and nothing more, which is what placement needs
 to know. Platform (fleet) placement still requires `ceiling` hosts.
 
+## Host pressure
+
+The reaper sheds idle sandboxes for host memory pressure (`PI_POD_SANDBOX_PRESSURE_THRESHOLD`,
+PSI `some` avg10 at the cgroup root, default 20%) only when memory is also scarce: the host's
+available memory is below `PI_POD_SANDBOX_RESERVE_MEMORY_GB`, or the sandboxes' combined
+working set is within a tenth of the fleet cap. Root PSI alone is not evidence of that: it
+includes every task stalled against its own sandbox's ceiling. Measured on a 504 GB host with
+500 GB available: one pod thrashing at its 8 GiB ceiling put root PSI at 70%, and shedding on
+that number froze other tenants' idle pods without relieving anything.
+
 ## Swap and the throttle band
 
 `PI_POD_SANDBOX_SWAP_GB` (`auto`, a number, or unset/0 to leave host swap alone) makes the
