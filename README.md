@@ -26,7 +26,7 @@ On a Linux host with 8 GB of RAM, Docker with the Compose plugin, `git`, `openss
 22.19 or later:
 
 ```sh
-git clone https://github.com/pi-pod/pipod.git && cd pipod
+git clone https://github.com/edverma/pipod.git && cd pipod
 selfhost/upgrade                            # install: generates secrets, builds, starts
 selfhost/add-user you@example.com --owner   # your account
 (cd cli && npm ci && npm run build) && npm install -g ./cli

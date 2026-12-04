@@ -27,7 +27,7 @@ curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y 
 Commands below run from the repository root.
 
 ```bash
-git clone https://github.com/pi-pod/pipod.git
+git clone https://github.com/edverma/pipod.git
 cd pipod
 ```
 
