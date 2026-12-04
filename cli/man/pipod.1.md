@@ -980,5 +980,5 @@ NO_COLOR               plain output without color
 
 ## SEE ALSO
 
-pipod-config(5), https://github.com/pi-pod/pipod, and docs/self-host.md there for running
+pipod-config(5), https://github.com/edverma/pipod, and docs/self-host.md there for running
 a server.
