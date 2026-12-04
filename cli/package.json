@@ -7,10 +7,10 @@
   "homepage": "https://pipod.dev",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pi-pod/pipod.git",
+    "url": "git+https://github.com/edverma/pipod.git",
     "directory": "cli"
   },
-  "bugs": "https://github.com/pi-pod/pipod/issues",
+  "bugs": "https://github.com/edverma/pipod/issues",
   "bin": {
     "pipod": "dist/cli.js",
     "pp": "dist/cli.js"
