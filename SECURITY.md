@@ -6,7 +6,7 @@ Report privately through GitHub. Do not open a public issue and do not post deta
 request or discussion.
 
 1. Open a draft advisory at
-   [`pi-pod/pipod/security/advisories/new`](https://github.com/pi-pod/pipod/security/advisories/new).
+   [`edverma/pipod/security/advisories/new`](https://github.com/edverma/pipod/security/advisories/new).
 2. Include the affected component and version or commit, what an attacker gains, and the
    smallest reproduction you have.
 3. Redact credentials, tokens, and any real user data from your report.

@@ -16,7 +16,7 @@ The manual, [man/pipod.1.md](man/pipod.1.md) and [man/pipod-config.5.md](man/pip
 is the only copy of the help text: `--help` prints a command's opening block, `pipod help`
 prints whole entries, and `npm run build` renders the man pages.
 
-Running your own server: [docs/self-host.md](https://github.com/pi-pod/pipod/blob/main/docs/self-host.md).
+Running your own server: [docs/self-host.md](https://github.com/edverma/pipod/blob/main/docs/self-host.md).
 The npm release works with any server at least as new as it; a CLI newer than its server is
 refused, so upgrade the server first. Building the CLI from the server's own checkout always
 matches.
